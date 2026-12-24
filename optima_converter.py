@@ -20,1270 +20,7 @@ st.set_page_config(
     page_icon="📊",
     layout="centered",
 )
-st.write("""
-```
-Option Explicit
 
-Private Const SHEET_PWD As String = "optima"
-Private Const DEFAULT_OPT_SITE As String = "10"
-
-Public Sub SaveMasterEntryUpdates()
-    Dim wsM As Worksheet, wsP As Worksheet, wsV As Worksheet, wsL As Worksheet, wsC As Worksheet, wsLst As Worksheet
-    Set wsM = ThisWorkbook.Sheets("Master_Entry")
-    Set wsP = ThisWorkbook.Sheets("Participants")
-    Set wsV = ThisWorkbook.Sheets("Clinical_Visits")
-    Set wsL = ThisWorkbook.Sheets("Lab_Samples")
-    Set wsC = ThisWorkbook.Sheets("CFT_Tracking")
-    Set wsLst = ThisWorkbook.Sheets("Validation_Lists")
-
-    Dim origC3 As Variant, origC4 As Variant, origC6 As Variant
-    origC3 = wsM.Range("C3").Value
-    origC4 = wsM.Range("C4").Value
-    origC6 = wsM.Range("C6").Value
-
-    Dim optID As String, urnVal As String, tpVal As String, lastNameSearch As String
-    optID = Trim(CStr(wsM.Range("C5").Value))
-    urnVal = Trim(CStr(wsM.Range("E5").Value))
-    tpVal = Trim(CStr(origC6))
-    If Trim(CStr(origC3)) = "" And Trim(CStr(origC4)) <> "" And Not IsNumeric(Trim(CStr(origC4))) Then
-        lastNameSearch = Trim(CStr(origC4))
-    Else
-        lastNameSearch = ""
-    End If
-
-    Dim r As Long, pendingCount As Long
-    pendingCount = 0
-    For r = 9 To 67
-        If Not IsLockedMasterRow(r) Then
-            If Trim(CStr(wsM.Range("E" & r).Value)) <> "" Then pendingCount = pendingCount + 1
-        End If
-    Next r
-
-    If pendingCount = 0 Then
-        MsgBox "No new values entered in Column E.", vbInformation, "Nothing to Save"
-        wsM.Activate
-        Exit Sub
-    End If
-
-    Application.ScreenUpdating = False
-    Application.EnableEvents = False
-    On Error GoTo ErrHandler
-
-    Dim mProt As Boolean, abortSave As Boolean
-    Dim savedCount As Long, errCount As Long
-    mProt = wsM.ProtectContents
-    abortSave = False
-    savedCount = 0: errCount = 0
-    If mProt Then wsM.Unprotect Password:=SHEET_PWD
-    wsM.Range("F9:F67").ClearContents
-
-    Dim pRow As Long, vRow As Long, lRow As Long, cRow As Long
-    Dim createdP As Long, createdV As Long, createdL As Long, createdC As Long
-    Dim wasCreated As Boolean
-    pRow = 0: vRow = 0: lRow = 0: cRow = 0
-    createdP = 0: createdV = 0: createdL = 0: createdC = 0
-
-    If optID <> "" Or urnVal <> "" Or lastNameSearch <> "" Then
-        pRow = FindParticipantRow(wsP, optID, urnVal, lastNameSearch)
-    End If
-
-    ' Do not allow an invalid/unlisted value in C3 to create a new participant
-    If Trim(CStr(origC3)) <> "" And pRow = 0 Then
-        MsgBox "OPT ID '" & Trim(CStr(origC3)) & "' was not found in Participants. Please select an existing OPT ID from the C3 dropdown, or clear C3 & C4 to add a new participant.", vbExclamation, "Invalid OPT ID"
-        abortSave = True
-        GoTo CleanExit
-    End If
-
-    Dim rawEnteredOPT As String, enteredOPT As String
-    rawEnteredOPT = Trim(CStr(wsM.Range("E9").Value))
-    If UCase(rawEnteredOPT) = "CLEAR" Or UCase(rawEnteredOPT) = "[CLEAR]" Then
-        enteredOPT = ""
-    ElseIf rawEnteredOPT <> "" Then
-        enteredOPT = NormalizeOptId(rawEnteredOPT)
-        If enteredOPT = "" Then
-            wsM.Range("F9").Value = "ERR: Invalid OPT Number (enter digits e.g. 532/1000 or OPT-XX-XXX)"
-            errCount = errCount + 1
-            abortSave = True
-            GoTo CleanExit
-        ElseIf UCase(rawEnteredOPT) <> enteredOPT Then
-            wsM.Range("E9").Value = enteredOPT
-        End If
-    End If
-
-    If pRow = 0 Then
-        Dim newURN As String, newLName As String
-        newLName = Trim(CStr(wsM.Range("E10").Value))
-        newURN = Trim(CStr(wsM.Range("E12").Value))
-        If newURN = "" And IsNumeric(urnVal) Then newURN = urnVal
-
-        If newURN <> "" Or newLName <> "" Or enteredOPT <> "" Then
-            If MsgBox("No matching participant found. Add a NEW participant to Participants?", vbYesNo + vbQuestion, "Add New Participant") = vbYes Then
-                Dim createOPT As String
-                ' Only use E9 (enteredOPT) — never create an OPT ID from C3/C5
-                createOPT = enteredOPT
-                pRow = CreateNewParticipantRow(wsP, createOPT, newURN)
-                createdP = pRow
-                If createOPT <> "" Then
-                    optID = createOPT
-                    AddOptToValidationList createOPT
-                    wsM.Range("C3").Value = createOPT
-                    wsM.Range("C4").ClearContents
-                ElseIf newURN <> "" Then
-                    wsM.Range("C3").ClearContents
-                    If IsNumeric(newURN) Then wsM.Range("C4").Value = CLng(newURN) Else wsM.Range("C4").Value = newURN
-                End If
-                urnVal = newURN
-            End If
-        End If
-    End If
-
-    ' Stage undo snapshot in memory; only commit snapshot if savedCount > 0
-    Dim undoArr(1 To 70, 1 To 6) As Variant
-
-    For r = 9 To 67
-        If IsLockedMasterRow(r) Then GoTo NextRow
-        Dim rawVal As Variant, sRaw As String
-        rawVal = wsM.Range("E" & r).Value
-        sRaw = Trim(CStr(rawVal))
-        If sRaw = "" Then GoTo NextRow
-
-        Dim isClearCmd As Boolean
-        isClearCmd = (UCase(sRaw) = "CLEAR" Or UCase(sRaw) = "[CLEAR]")
-
-        Dim targetSheet As String, targetCol As String, isDateField As Boolean, isDateTimeField As Boolean
-        GetTargetMapping r, targetSheet, targetCol, isDateField, isDateTimeField
-        If targetSheet = "" Then GoTo NextRow
-
-        Dim writeVal As Variant
-        If isClearCmd Then
-            writeVal = Empty
-        ElseIf isDateField Then
-            writeVal = ParseDateDDMMYYYY(rawVal)
-            If IsError(writeVal) Then
-                wsM.Range("F" & r).Value = "ERR: Invalid date (use DD-MM-YYYY)"
-                errCount = errCount + 1
-                GoTo NextRow
-            End If
-        ElseIf r = 51 Or r = 52 Or r = 55 Then
-            writeVal = NormalizeTimeNoColon(rawVal)
-            If IsError(writeVal) Then
-                wsM.Range("F" & r).Value = "ERR: Invalid time (use HHMM or HH:MM)"
-                errCount = errCount + 1
-                GoTo NextRow
-            End If
-        Else
-            writeVal = rawVal
-        End If
-
-        Dim prevVal As Variant
-        Select Case targetSheet
-            Case "Participants"
-                If pRow = 0 Then
-                    wsM.Range("F" & r).Value = "ERR: Select patient or enter Name/URN to add"
-                    errCount = errCount + 1
-                Else
-                    If r = 9 And Not isClearCmd Then
-                        Dim normOpt As String
-                        normOpt = NormalizeOptId(writeVal)
-                        If normOpt = "" Then
-                            wsM.Range("F" & r).Value = "ERR: Invalid OPT Number (enter digits or OPT-XX-XXX)"
-                            errCount = errCount + 1
-                            GoTo NextRow
-                        End If
-                        writeVal = normOpt
-                        rawVal = normOpt
-                        optID = normOpt
-                        AddOptToValidationList optID
-                        wsM.Range("C3").Value = optID
-                        wsM.Range("C4").ClearContents
-                    End If
-
-                    prevVal = wsP.Range(targetCol & pRow).Value
-                    If isClearCmd Then
-                        ClearCellSafe wsP, pRow, targetCol
-                        wsM.Range("F" & r).Value = "OK - Cleared"
-                    Else
-                        WriteCellSafe wsP, pRow, targetCol, writeVal, isDateField, isDateTimeField
-                        wsM.Range("F" & r).Value = "OK"
-                    End If
-                    savedCount = savedCount + 1
-                    RecordUndoItem undoArr, savedCount, r, "Participants", pRow, targetCol, prevVal, rawVal
-                    wsM.Range("E" & r).ClearContents
-                End If
-
-            Case "Clinical_Visits"
-                If optID = "" Then
-                    wsM.Range("F" & r).Value = "ERR: Clinical_Visits requires OPT_ID"
-                    errCount = errCount + 1
-                Else
-                    If vRow = 0 Then
-                        vRow = FindOrCreateVisitRow(wsV, optID, wasCreated)
-                        If wasCreated Then createdV = vRow
-                    End If
-                    prevVal = wsV.Range(targetCol & vRow).Value
-                    If isClearCmd Then
-                        ClearCellSafe wsV, vRow, targetCol
-                        wsM.Range("F" & r).Value = "OK - Cleared"
-                    Else
-                        WriteCellSafe wsV, vRow, targetCol, writeVal, isDateField, isDateTimeField
-                        wsM.Range("F" & r).Value = "OK"
-                    End If
-                    savedCount = savedCount + 1
-                    RecordUndoItem undoArr, savedCount, r, "Clinical_Visits", vRow, targetCol, prevVal, rawVal
-                    wsM.Range("E" & r).ClearContents
-                End If
-
-            Case "Lab_Samples"
-                If optID = "" Or (tpVal <> "1" And tpVal <> "2" And tpVal <> "3") Then
-                    wsM.Range("F" & r).Value = "ERR: Lab_Samples requires OPT_ID & Timepoint 1-3"
-                    errCount = errCount + 1
-                Else
-                    If lRow = 0 Then
-                        lRow = FindOrCreateLabRow(wsL, optID, CLng(tpVal), wasCreated)
-                        If wasCreated Then createdL = lRow
-                    End If
-                    prevVal = wsL.Range(targetCol & lRow).Value
-                    If isClearCmd Then
-                        ClearCellSafe wsL, lRow, targetCol
-                        wsM.Range("F" & r).Value = "OK - Cleared"
-                    Else
-                        WriteCellSafe wsL, lRow, targetCol, writeVal, isDateField, isDateTimeField, (r = 51 Or r = 52 Or r = 55)
-                        wsM.Range("F" & r).Value = "OK"
-                    End If
-                    savedCount = savedCount + 1
-                    RecordUndoItem undoArr, savedCount, r, "Lab_Samples", lRow, targetCol, prevVal, rawVal
-                    wsM.Range("E" & r).ClearContents
-                End If
-
-            Case "CFT_Tracking"
-                If optID = "" Then
-                    wsM.Range("F" & r).Value = "ERR: CFT_Tracking requires OPT_ID"
-                    errCount = errCount + 1
-                Else
-                    If cRow = 0 Then
-                        cRow = FindOrCreateCftRow(wsC, optID, wasCreated)
-                        If wasCreated Then createdC = cRow
-                    End If
-                    prevVal = wsC.Range(targetCol & cRow).Value
-                    If isClearCmd Then
-                        ClearCellSafe wsC, cRow, targetCol
-                        wsM.Range("F" & r).Value = "OK - Cleared"
-                    Else
-                        WriteCellSafe wsC, cRow, targetCol, writeVal, isDateField, isDateTimeField
-                        wsM.Range("F" & r).Value = "OK"
-                    End If
-                    savedCount = savedCount + 1
-                    RecordUndoItem undoArr, savedCount, r, "CFT_Tracking", cRow, targetCol, prevVal, rawVal
-                    wsM.Range("E" & r).ClearContents
-                End If
-        End Select
-
-NextRow:
-    Next r
-
-    ' Sort non-override Lab_Samples rows at the bottom by Date then Time and sync Undo row numbers
-    If lRow > 0 Then
-        SortLabSamplesByDateTime
-        If savedCount > 0 Then
-            Dim postSortLRow As Long, uIdx As Long
-            postSortLRow = FindLabRowByOptTp(wsL, optID, CLng(tpVal))
-            If postSortLRow > 0 Then
-                If createdL > 0 Then createdL = postSortLRow
-                For uIdx = 1 To savedCount
-                    If undoArr(uIdx, 2) = "Lab_Samples" Then undoArr(uIdx, 3) = postSortLRow
-                Next uIdx
-            End If
-        End If
-    End If
-
-    ' Persist undo snapshot into hidden Validation_Lists!L1:U70
-    If savedCount > 0 Then
-        wsLst.Range("L1:U70").ClearContents
-        wsLst.Range("L1").Value = Now
-        wsLst.Range("M1").Value = optID
-        wsLst.Range("N1").Value = urnVal
-        wsLst.Range("O1").Value = origC6
-        wsLst.Range("P1").Value = createdP
-        wsLst.Range("Q1").Value = createdV
-        wsLst.Range("R1").Value = createdL
-        wsLst.Range("S1").Value = createdC
-        wsLst.Range("T1").Value = origC3
-        wsLst.Range("U1").Value = origC4
-
-        Dim i As Long
-        For i = 1 To savedCount
-            wsLst.Cells(i + 1, "L").Value = undoArr(i, 1)
-            wsLst.Cells(i + 1, "M").Value = undoArr(i, 2)
-            wsLst.Cells(i + 1, "N").Value = undoArr(i, 3)
-            wsLst.Cells(i + 1, "O").Value = undoArr(i, 4)
-            wsLst.Cells(i + 1, "P").Value = undoArr(i, 5)
-            wsLst.Cells(i + 1, "Q").Value = undoArr(i, 6)
-        Next i
-    End If
-
-    Application.Calculate
-
-CleanExit:
-    If mProt Then wsM.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
-    wsM.Activate
-    Application.EnableEvents = True
-    Application.ScreenUpdating = True
-
-    If Not abortSave Then
-        If errCount > 0 Then
-            MsgBox savedCount & " saved, " & errCount & " error(s). See Column F on Master_Entry.", vbExclamation, "Save Complete (With Errors)"
-        Else
-            MsgBox savedCount & " field(s) saved successfully. See Column F.", vbInformation, "Save Complete"
-        End If
-    End If
-    Exit Sub
-
-ErrHandler:
-    errCount = errCount + 1
-    If r >= 9 And r <= 67 Then wsM.Range("F" & r).Value = "ERR: " & Err.Description
-    Resume CleanExit
-End Sub
-
-Private Sub AddOptToValidationList(ByVal newOpt As String)
-    If Trim(newOpt) = "" Then Exit Sub
-    Dim wsLst As Worksheet, lastR As Long, r As Long
-    Set wsLst = ThisWorkbook.Sheets("Validation_Lists")
-    lastR = wsLst.Cells(wsLst.Rows.Count, "F").End(xlUp).Row
-    For r = 2 To lastR
-        If UCase(Trim(CStr(wsLst.Cells(r, "F").Value))) = UCase(Trim(newOpt)) Then Exit Sub
-    Next r
-    lastR = lastR + 1
-    wsLst.Cells(lastR, "F").Value = Trim(newOpt)
-
-    Dim wsM As Worksheet, wasProt As Boolean
-    Set wsM = ThisWorkbook.Sheets("Master_Entry")
-    wasProt = wsM.ProtectContents
-    If wasProt Then wsM.Unprotect Password:=SHEET_PWD
-    On Error Resume Next
-    With wsM.Range("C3").Validation
-        .Delete
-        .Add Type:=xlValidateList, AlertStyle:=xlValidAlertStop, Operator:=xlBetween, Formula1:="=Validation_Lists!$F$2:$F$" & lastR
-        .IgnoreBlank = True
-        .InCellDropdown = True
-        .ErrorTitle = "Select Existing OPT ID"
-        .ErrorMessage = "Please select an existing OPT ID from the dropdown list."
-        .ShowError = True
-    End With
-    On Error GoTo 0
-    If wasProt Then wsM.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
-End Sub
-
-Public Function NormalizeOptId(ByVal rawInput As Variant) As String
-    Dim s As String
-    s = UCase(Trim(CStr(rawInput)))
-    If s = "" Then Exit Function
-
-    Dim numVal As Long, numFormatted As String
-
-    ' Already OPT-XX-XXX... (3 to 6 digits after second dash)
-    If Len(s) >= 10 And Len(s) <= 13 And Left(s, 4) = "OPT-" And Mid(s, 7, 1) = "-" Then
-        Dim fullNum As String
-        fullNum = Mid(s, 8)
-        If IsAllDigits(Mid(s, 5, 2)) And IsAllDigits(fullNum) And CLng(fullNum) >= 1 Then
-            NormalizeOptId = s
-            Exit Function
-        End If
-    End If
-
-    ' Short site-number XX-XXX... (e.g. 10-1000 -> OPT-10-1000)
-    Dim dashPos As Long
-    dashPos = InStr(s, "-")
-    If dashPos > 1 Then
-        Dim sitePart As String, numPart As String
-        sitePart = Left(s, dashPos - 1)
-        numPart = Mid(s, dashPos + 1)
-        If IsAllDigits(sitePart) And Len(sitePart) <= 2 And IsAllDigits(numPart) And Len(numPart) >= 1 And Len(numPart) <= 6 Then
-            numVal = CLng(numPart)
-            If numVal >= 1 Then
-                numFormatted = IIf(numVal < 1000, Right("000" & CStr(numVal), 3), CStr(numVal))
-                NormalizeOptId = "OPT-" & Right("00" & sitePart, 2) & "-" & numFormatted
-                Exit Function
-            End If
-        End If
-    End If
-
-    ' Digits only 1-6 chars (e.g. 532 -> OPT-10-532, 1000 -> OPT-10-1000)
-    If IsAllDigits(s) And Len(s) >= 1 And Len(s) <= 6 Then
-        numVal = CLng(s)
-        If numVal >= 1 Then
-            numFormatted = IIf(numVal < 1000, Right("000" & CStr(numVal), 3), CStr(numVal))
-            NormalizeOptId = "OPT-" & DEFAULT_OPT_SITE & "-" & numFormatted
-            Exit Function
-        End If
-    End If
-
-    NormalizeOptId = ""
-End Function
-
-Private Function IsAllDigits(ByVal s As String) As Boolean
-    Dim i As Long, ch As String
-    If s = "" Then Exit Function
-    For i = 1 To Len(s)
-        ch = Mid(s, i, 1)
-        If ch < "0" Or ch > "9" Then Exit Function
-    Next i
-    IsAllDigits = True
-End Function
-
-Public Sub UndoLastMasterEntryCommit()
-    Dim wsM As Worksheet, wsLst As Worksheet
-    Set wsM = ThisWorkbook.Sheets("Master_Entry")
-    Set wsLst = ThisWorkbook.Sheets("Validation_Lists")
-
-    Dim lastU As Long
-    lastU = wsLst.Cells(wsLst.Rows.Count, "L").End(xlUp).Row
-    If lastU < 2 Then
-        MsgBox "No previous commit found to undo.", vbInformation, "Nothing to Undo"
-        wsM.Activate
-        Exit Sub
-    End If
-
-    If MsgBox("Undo the last saved commit (" & (lastU - 1) & " field(s)) and move those entries back into Column E?", vbYesNo + vbQuestion, "Confirm Undo Commit") <> vbYes Then
-        Exit Sub
-    End If
-
-    Application.ScreenUpdating = False
-    Application.EnableEvents = False
-    On Error GoTo UndoErr
-
-    Dim mProt As Boolean
-    mProt = wsM.ProtectContents
-    If mProt Then wsM.Unprotect Password:=SHEET_PWD
-
-    ' Restore lookup context and clear current uncommitted inputs
-    wsM.Range("C3").Value = wsLst.Range("T1").Value
-    wsM.Range("C4").Value = wsLst.Range("U1").Value
-    wsM.Range("C6").Value = wsLst.Range("O1").Value
-
-    Dim r As Long
-    For r = 9 To 67
-        If Not wsM.Range("E" & r).Locked Then wsM.Range("E" & r).ClearContents
-    Next r
-    wsM.Range("F9:F67").ClearContents
-
-    Dim createdP As Long, createdV As Long, createdL As Long, createdC As Long
-    createdP = CLng(val(wsLst.Range("P1").Value))
-    createdV = CLng(val(wsLst.Range("Q1").Value))
-    createdL = CLng(val(wsLst.Range("R1").Value))
-    createdC = CLng(val(wsLst.Range("S1").Value))
-
-    Dim touchedLab As Boolean
-    touchedLab = (createdL > 0)
-
-    Dim k As Long, undoneCount As Long
-    undoneCount = 0
-
-    For k = 2 To lastU
-        Dim mRow As Long, shName As String, tRow As Long, tCol As String
-        Dim prevVal As Variant, origInput As Variant
-        mRow = CLng(wsLst.Cells(k, "L").Value)
-        shName = CStr(wsLst.Cells(k, "M").Value)
-        tRow = CLng(wsLst.Cells(k, "N").Value)
-        tCol = CStr(wsLst.Cells(k, "O").Value)
-        prevVal = wsLst.Cells(k, "P").Value
-        origInput = wsLst.Cells(k, "Q").Value
-
-        If shName = "Lab_Samples" Then touchedLab = True
-
-        Dim rowWasNew As Boolean
-        rowWasNew = ((shName = "Participants" And tRow = createdP) Or _
-                     (shName = "Clinical_Visits" And tRow = createdV) Or _
-                     (shName = "Lab_Samples" And tRow = createdL) Or _
-                     (shName = "CFT_Tracking" And tRow = createdC))
-
-        If Not rowWasNew Then
-            Dim wsT As Worksheet
-            Set wsT = ThisWorkbook.Sheets(shName)
-            If IsEmpty(prevVal) Or CStr(prevVal) = "" Then
-                ClearCellSafe wsT, tRow, tCol
-            Else
-                Dim dmy1 As String, dmy2 As String, isDt As Boolean, isDtTm As Boolean
-                GetTargetMapping mRow, dmy1, dmy2, isDt, isDtTm
-                WriteCellSafe wsT, tRow, tCol, prevVal, isDt, isDtTm, (shName = "Lab_Samples" And (mRow = 51 Or mRow = 52 Or mRow = 55))
-            End If
-        End If
-
-        wsM.Range("E" & mRow).Value = origInput
-        wsM.Range("F" & mRow).Value = "WARN: Undone - restored to Col E"
-        undoneCount = undoneCount + 1
-    Next k
-
-    If createdC > 0 Then DeleteRowSafe ThisWorkbook.Sheets("CFT_Tracking"), createdC
-    If createdL > 0 Then DeleteRowSafe ThisWorkbook.Sheets("Lab_Samples"), createdL
-    If createdV > 0 Then DeleteRowSafe ThisWorkbook.Sheets("Clinical_Visits"), createdV
-    If createdP > 0 Then DeleteRowSafe ThisWorkbook.Sheets("Participants"), createdP
-
-    If touchedLab Then SortLabSamplesByDateTime
-
-    wsLst.Range("L1:U70").ClearContents
-    Application.Calculate
-
-UndoClean:
-    If mProt Then wsM.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
-    wsM.Activate
-    Application.EnableEvents = True
-    Application.ScreenUpdating = True
-    MsgBox undoneCount & " field(s) undone and restored to Column E.", vbInformation, "Undo Complete"
-    Exit Sub
-
-UndoErr:
-    MsgBox "Undo failed: " & Err.Description, vbCritical, "Undo Error"
-    Resume UndoClean
-End Sub
-
-Private Sub RecordUndoItem(ByRef arr As Variant, ByVal idx As Long, ByVal mRow As Long, ByVal shName As String, ByVal tRow As Long, ByVal tCol As String, ByVal prevVal As Variant, ByVal rawInput As Variant)
-    arr(idx, 1) = mRow
-    arr(idx, 2) = shName
-    arr(idx, 3) = tRow
-    arr(idx, 4) = tCol
-    arr(idx, 5) = prevVal
-    arr(idx, 6) = rawInput
-End Sub
-
-Private Sub DeleteRowSafe(ByVal ws As Worksheet, ByVal rowNum As Long)
-    Dim minDataRow As Long
-    minDataRow = IIf(ws.Name = "Participants", 3, 2)
-    If rowNum < minDataRow Then Exit Sub
-    Dim wasProtected As Boolean
-    wasProtected = ws.ProtectContents
-    If wasProtected Then ws.Unprotect Password:=SHEET_PWD
-    ws.Rows(rowNum).Delete
-    If wasProtected Then ws.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
-End Sub
-
-Private Function IsLockedMasterRow(ByVal r As Long) As Boolean
-    Select Case r
-        Case 14, 20, 31, 32, 36, 40, 44, 54, 57, 59, 60
-            IsLockedMasterRow = True
-        Case Else
-            IsLockedMasterRow = False
-    End Select
-End Function
-
-Private Sub GetTargetMapping(ByVal r As Long, ByRef sheetName As String, ByRef colLet As String, ByRef isDateFld As Boolean, ByRef isDateTimeFld As Boolean)
-    sheetName = "": colLet = "": isDateFld = False: isDateTimeFld = False
-    Select Case r
-        ' Demographics & Screening (Participants)
-        Case 9:  sheetName = "Participants": colLet = "A"
-        Case 10: sheetName = "Participants": colLet = "C"
-        Case 11: sheetName = "Participants": colLet = "D"
-        Case 12: sheetName = "Participants": colLet = "E"
-        Case 13: sheetName = "Participants": colLet = "F":  isDateFld = True
-        Case 15: sheetName = "Participants": colLet = "H"
-        Case 16: sheetName = "Participants": colLet = "I"
-        Case 17: sheetName = "Participants": colLet = "J"
-        Case 18: sheetName = "Participants": colLet = "M":  isDateFld = True
-        Case 19: sheetName = "Participants": colLet = "P":  isDateFld = True
-        Case 21: sheetName = "Participants": colLet = "N"
-        Case 22: sheetName = "Participants": colLet = "R"
-        Case 23: sheetName = "Participants": colLet = "S"
-        Case 24: sheetName = "Participants": colLet = "T"
-        Case 25: sheetName = "Participants": colLet = "Z"   ' Reason for Declining / Notes
-        Case 26: sheetName = "Participants": colLet = "U"   ' Consent Options
-        Case 27: sheetName = "Participants": colLet = "AB"  ' Consents to CFTs (Y/N)
-        Case 28: sheetName = "Participants": colLet = "W"
-        Case 29: sheetName = "Participants": colLet = "X"
-        Case 30: sheetName = "Participants": colLet = "Y"
-
-        ' Clinical Visits
-        Case 33: sheetName = "Clinical_Visits": colLet = "E":  isDateFld = True
-        Case 34: sheetName = "Clinical_Visits": colLet = "K"   ' Enrolment REDCap
-        Case 35: sheetName = "Clinical_Visits": colLet = "L":  isDateFld = True: isDateTimeFld = True
-        Case 37: sheetName = "Clinical_Visits": colLet = "R"   ' Visit 1 Midwife
-        Case 38: sheetName = "Clinical_Visits": colLet = "S"   ' Visit 1 REDCap
-        Case 39: sheetName = "Clinical_Visits": colLet = "T":  isDateFld = True: isDateTimeFld = True
-        Case 41: sheetName = "Clinical_Visits": colLet = "AA"  ' Visit 2 Midwife
-        Case 42: sheetName = "Clinical_Visits": colLet = "AB"  ' Visit 2 REDCap
-        Case 43: sheetName = "Clinical_Visits": colLet = "AC": isDateFld = True: isDateTimeFld = True
-        Case 45: sheetName = "Clinical_Visits": colLet = "AI"  ' Visit 3 Midwife
-        Case 46: sheetName = "Clinical_Visits": colLet = "AJ"  ' Visit 3 REDCap
-        Case 47: sheetName = "Clinical_Visits": colLet = "AK": isDateFld = True
-        Case 48: sheetName = "Clinical_Visits": colLet = "AM"
-        Case 49: sheetName = "Clinical_Visits": colLet = "AQ"  ' Delivery REDCap
-
-        ' Lab Samples
-        Case 50: sheetName = "Lab_Samples": colLet = "E": isDateFld = True
-        Case 51: sheetName = "Lab_Samples": colLet = "F"
-        Case 52: sheetName = "Lab_Samples": colLet = "G"
-        Case 53: sheetName = "Lab_Samples": colLet = "H"
-        Case 55: sheetName = "Lab_Samples": colLet = "L"
-        Case 56: sheetName = "Lab_Samples": colLet = "M"
-        Case 58: sheetName = "Lab_Samples": colLet = "R"
-
-        ' CFT Tracking
-        Case 61: sheetName = "CFT_Tracking": colLet = "D": isDateFld = True
-        Case 62: sheetName = "CFT_Tracking": colLet = "F"
-        Case 63: sheetName = "CFT_Tracking": colLet = "G"
-
-        ' Withdrawal (Participants)
-        Case 64: sheetName = "Participants": colLet = "AC": isDateFld = True
-        Case 65: sheetName = "Participants": colLet = "AE"
-        Case 66: sheetName = "Participants": colLet = "AF"
-        Case 67: sheetName = "Participants": colLet = "AG"
-    End Select
-End Sub
-
-Private Sub WriteCellSafe(ByVal ws As Worksheet, ByVal rowNum As Long, ByVal colLet As String, ByVal val As Variant, ByVal isDateFld As Boolean, ByVal isDateTimeFld As Boolean, Optional ByVal isTimeFld As Boolean = False)
-    Dim wasProtected As Boolean
-    wasProtected = ws.ProtectContents
-    If wasProtected Then ws.Unprotect Password:=SHEET_PWD
-
-    With ws.Range(colLet & rowNum)
-        .Value = val
-        If isDateTimeFld Then
-            .NumberFormat = "dd-mm-yyyy hh:mm;;"
-        ElseIf isDateFld Then
-            .NumberFormat = "dd-mm-yyyy;;"
-        ElseIf isTimeFld Then
-            .NumberFormat = "hh:mm"
-        End If
-    End With
-
-    If wasProtected Then ws.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
-End Sub
-
-Public Function NormalizeTimeNoColon(ByVal rawVal As Variant) As Variant
-    If IsError(rawVal) Or IsEmpty(rawVal) Then
-        NormalizeTimeNoColon = CVErr(xlErrValue)
-        Exit Function
-    End If
-
-    Dim s As String
-    s = Trim(CStr(rawVal))
-    If s = "" Then
-        NormalizeTimeNoColon = CVErr(xlErrValue)
-        Exit Function
-    End If
-
-    If VarType(rawVal) = vbDate Or IsNumeric(rawVal) Then
-        Dim dVal As Double
-        dVal = CDbl(rawVal)
-        If dVal >= 0 And dVal < 1 Then
-            NormalizeTimeNoColon = dVal
-            Exit Function
-        End If
-
-        If dVal = Fix(dVal) And dVal >= 0 And dVal <= 2359 Then
-            Dim n As Long, hh As Long, mm As Long
-            n = CLng(dVal)
-            hh = n \ 100
-            mm = n Mod 100
-            If hh >= 0 And hh <= 23 And mm >= 0 And mm <= 59 Then
-                NormalizeTimeNoColon = CDbl(TimeSerial(hh, mm, 0))
-                Exit Function
-            End If
-        End If
-
-        NormalizeTimeNoColon = CVErr(xlErrValue)
-        Exit Function
-    End If
-
-    If InStr(s, ":") > 0 And InStr(s, "-") = 0 And InStr(s, "/") = 0 Then
-        If IsDate(s) Then
-            NormalizeTimeNoColon = CDbl(TimeValue(s))
-            Exit Function
-        End If
-    End If
-
-    NormalizeTimeNoColon = CVErr(xlErrValue)
-End Function
-
-Public Function ParseDateDDMMYYYY(ByVal v As Variant) As Variant
-    If IsError(v) Or IsEmpty(v) Then
-        ParseDateDDMMYYYY = CVErr(xlErrValue)
-        Exit Function
-    End If
-
-    If VarType(v) = vbDate Or IsNumeric(v) Then
-        ParseDateDDMMYYYY = CDate(v)
-        Exit Function
-    End If
-
-    Dim s As String, datePart As String, timePart As String, spPos As Long
-    s = Trim(CStr(v))
-    spPos = InStr(s, " ")
-    If spPos > 0 Then
-        datePart = Left(s, spPos - 1)
-        timePart = Trim(Mid(s, spPos + 1))
-    Else
-        datePart = s
-        timePart = ""
-    End If
-
-    datePart = Replace(Replace(datePart, ".", "/"), "-", "/")
-    Dim parts() As String
-    parts = Split(datePart, "/")
-
-    Dim d As Long, m As Long, y As Long, parsedDateOk As Boolean
-    parsedDateOk = False
-
-    If UBound(parts) = 2 Then
-        If IsNumeric(parts(0)) And IsNumeric(parts(1)) And IsNumeric(parts(2)) Then
-            d = CLng(parts(0)): m = CLng(parts(1)): y = CLng(parts(2))
-            If y < 100 Then y = 2000 + y
-            parsedDateOk = True
-        End If
-    ElseIf IsAllDigits(datePart) And Len(datePart) = 8 Then
-        d = CLng(Left(datePart, 2)): m = CLng(Mid(datePart, 3, 2)): y = CLng(Right(datePart, 4))
-        parsedDateOk = True
-    End If
-
-    If parsedDateOk Then
-        If m >= 1 And m <= 12 And d >= 1 And d <= 31 Then
-            Dim dtVal As Date
-            dtVal = DateSerial(y, m, d)
-            If Day(dtVal) = d And Month(dtVal) = m Then
-                If timePart <> "" Then
-                    Dim parsedTm As Variant
-                    parsedTm = NormalizeTimeNoColon(timePart)
-                    If IsError(parsedTm) Then
-                        ParseDateDDMMYYYY = CVErr(xlErrValue)
-                        Exit Function
-                    End If
-                    dtVal = dtVal + CDate(parsedTm)
-                End If
-                ParseDateDDMMYYYY = dtVal
-                Exit Function
-            End If
-        End If
-    End If
-
-    If IsDate(v) Then
-        ParseDateDDMMYYYY = CDate(v)
-    Else
-        ParseDateDDMMYYYY = CVErr(xlErrValue)
-    End If
-End Function
-
-Private Sub ClearCellSafe(ByVal ws As Worksheet, ByVal rowNum As Long, ByVal colLet As String)
-    Dim wasProtected As Boolean
-    wasProtected = ws.ProtectContents
-    If wasProtected Then ws.Unprotect Password:=SHEET_PWD
-    ws.Range(colLet & rowNum).ClearContents
-    If wasProtected Then ws.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
-End Sub
-
-Private Function FindParticipantRow(ByVal ws As Worksheet, ByVal optID As String, ByVal urnVal As String, Optional ByVal lastNameSearch As String = "") As Long
-    Dim lastR As Long, r As Long
-    lastR = ws.Cells(ws.Rows.Count, "E").End(xlUp).Row
-    If ws.Cells(ws.Rows.Count, "A").End(xlUp).Row > lastR Then lastR = ws.Cells(ws.Rows.Count, "A").End(xlUp).Row
-    If ws.Cells(ws.Rows.Count, "C").End(xlUp).Row > lastR Then lastR = ws.Cells(ws.Rows.Count, "C").End(xlUp).Row
-
-    If optID <> "" Then
-        For r = 3 To lastR
-            If UCase(Trim(CStr(ws.Cells(r, "A").Value))) = UCase(optID) Then
-                FindParticipantRow = r
-                Exit Function
-            End If
-        Next r
-    End If
-
-    If urnVal <> "" And UCase(urnVal) <> "MISSING_CHECK" Then
-        For r = 3 To lastR
-            If Trim(CStr(ws.Cells(r, "E").Value)) = urnVal Then
-                FindParticipantRow = r
-                Exit Function
-            End If
-        Next r
-    End If
-
-    If lastNameSearch <> "" Then
-        For r = 3 To lastR
-            If UCase(Trim(CStr(ws.Cells(r, "C").Value))) = UCase(lastNameSearch) Then
-                FindParticipantRow = r
-                Exit Function
-            End If
-        Next r
-    End If
-
-    FindParticipantRow = 0
-End Function
-
-Private Function CreateNewParticipantRow(ByVal ws As Worksheet, ByVal optID As String, ByVal newURN As String) As Long
-    Dim lastR As Long, newR As Long, nextNo As Long
-    lastR = ws.Cells(ws.Rows.Count, "E").End(xlUp).Row
-    If ws.Cells(ws.Rows.Count, "A").End(xlUp).Row > lastR Then lastR = ws.Cells(ws.Rows.Count, "A").End(xlUp).Row
-    If ws.Cells(ws.Rows.Count, "C").End(xlUp).Row > lastR Then lastR = ws.Cells(ws.Rows.Count, "C").End(xlUp).Row
-    If lastR < 2 Then lastR = 2
-    newR = lastR + 1
-    If lastR >= 3 Then CloneRowFormulas ws, lastR, newR, "A", "AL"
-
-    If lastR >= 3 Then
-        nextNo = Application.WorksheetFunction.Max(ws.Range("B3:B" & lastR)) + 1
-    Else
-        nextNo = 1
-    End If
-    WriteCellSafe ws, newR, "B", nextNo, False, False
-    If optID <> "" Then WriteCellSafe ws, newR, "A", optID, False, False
-    If newURN <> "" Then
-        If IsNumeric(newURN) Then
-            WriteCellSafe ws, newR, "E", CLng(newURN), False, False
-        Else
-            WriteCellSafe ws, newR, "E", newURN, False, False
-        End If
-    End If
-    CreateNewParticipantRow = newR
-End Function
-
-Private Function FindOrCreateVisitRow(ByVal ws As Worksheet, ByVal optID As String, ByRef wasCreated As Boolean) As Long
-    wasCreated = False
-    Dim lastR As Long, r As Long
-    lastR = ws.Cells(ws.Rows.Count, "A").End(xlUp).Row
-    For r = 2 To lastR
-        If UCase(Trim(CStr(ws.Cells(r, "A").Value))) = UCase(optID) Then
-            FindOrCreateVisitRow = r
-            Exit Function
-        End If
-    Next r
-
-    Dim newR As Long
-    newR = lastR + 1
-    If lastR >= 2 Then CloneRowFormulas ws, lastR, newR, "A", "AR"
-    WriteCellSafe ws, newR, "A", optID, False, False
-    wasCreated = True
-    FindOrCreateVisitRow = newR
-End Function
-
-Private Function FindOrCreateLabRow(ByVal ws As Worksheet, ByVal optID As String, ByVal tpNum As Long, ByRef wasCreated As Boolean) As Long
-    wasCreated = False
-    Dim lastR As Long, r As Long, keyStr As String
-    keyStr = UCase(optID & "_T" & tpNum)
-    lastR = ws.Cells(ws.Rows.Count, "B").End(xlUp).Row
-    For r = 2 To lastR
-        If UCase(Trim(CStr(ws.Cells(r, "A").Value))) = keyStr Then
-            FindOrCreateLabRow = r
-            Exit Function
-        End If
-    Next r
-
-    Dim newR As Long
-    newR = lastR + 1
-    If lastR >= 2 Then CloneRowFormulas ws, lastR, newR, "A", "V"
-    WriteCellSafe ws, newR, "B", optID, False, False
-    WriteCellSafe ws, newR, "D", tpNum, False, False
-    RebuildLabAutoLocFormulas ws, newR, newR
-    wasCreated = True
-    FindOrCreateLabRow = newR
-End Function
-
-Private Function FindOrCreateCftRow(ByVal ws As Worksheet, ByVal optID As String, ByRef wasCreated As Boolean) As Long
-    wasCreated = False
-    Dim lastR As Long, r As Long
-    lastR = ws.Cells(ws.Rows.Count, "A").End(xlUp).Row
-    For r = 2 To lastR
-        If UCase(Trim(CStr(ws.Cells(r, "A").Value))) = UCase(optID) Then
-            FindOrCreateCftRow = r
-            Exit Function
-        End If
-    Next r
-
-    Dim newR As Long
-    newR = lastR + 1
-    If lastR >= 2 Then CloneRowFormulas ws, lastR, newR, "A", "H"
-    WriteCellSafe ws, newR, "A", optID, False, False
-    wasCreated = True
-    FindOrCreateCftRow = newR
-End Function
-
-Private Sub CloneRowFormulas(ByVal ws As Worksheet, ByVal srcRow As Long, ByVal dstRow As Long, ByVal startCol As String, ByVal endCol As String)
-    Dim wasProtected As Boolean
-    wasProtected = ws.ProtectContents
-    If wasProtected Then ws.Unprotect Password:=SHEET_PWD
-
-    ws.Range(startCol & srcRow & ":" & endCol & srcRow).Copy Destination:=ws.Range(startCol & dstRow & ":" & endCol & dstRow)
-    Dim c As Range
-    For Each c In ws.Range(startCol & dstRow & ":" & endCol & dstRow)
-        If Not c.HasFormula Then c.ClearContents
-    Next c
-
-    If wasProtected Then ws.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
-End Sub
-
-Public Sub SyncFormResponsesToLabSamples()
-    Dim wsF As Worksheet, wsL As Worksheet, wsLst As Worksheet
-    On Error Resume Next
-    Set wsF = ThisWorkbook.Sheets("Form_Responses")
-    On Error GoTo 0
-    If wsF Is Nothing Then
-        MsgBox "Sheet 'Form_Responses' was not found.", vbExclamation, "Missing Sheet"
-        Exit Sub
-    End If
-
-    Set wsL = ThisWorkbook.Sheets("Lab_Samples")
-    Set wsLst = ThisWorkbook.Sheets("Validation_Lists")
-
-    Application.ScreenUpdating = False
-    Application.EnableEvents = False
-    On Error GoTo SyncErr
-
-    Dim fProt As Boolean
-    fProt = wsF.ProtectContents
-    If fProt Then wsF.Unprotect Password:=SHEET_PWD
-
-    Dim lastF As Long, chkCol As Variant, colLast As Long
-    lastF = 1
-    For Each chkCol In Array("A", "F", "G", "H", "I")
-        colLast = wsF.Cells(wsF.Rows.Count, CStr(chkCol)).End(xlUp).Row
-        If colLast > lastF Then lastF = colLast
-    Next chkCol
-    If wsF.ListObjects.Count > 0 Then
-        Dim lo As ListObject, tblLast As Long
-        Set lo = wsF.ListObjects(1)
-        If Not lo.DataBodyRange Is Nothing Then
-            tblLast = lo.DataBodyRange.Row + lo.DataBodyRange.Rows.Count - 1
-            If tblLast > lastF Then lastF = tblLast
-        End If
-    End If
-
-    Dim checkStart As Long, r As Long
-    checkStart = 2
-    If lastF < 2 Then GoTo SyncClean
-
-    checkStart = lastF - 49
-    If checkStart < 2 Then checkStart = 2
-
-    If Trim(CStr(wsF.Cells(2, "O").Formula)) <> "" Then
-        For r = checkStart To lastF
-            If HasFormRowData(wsF, r) Then
-                If Trim(CStr(wsF.Cells(r, "O").Formula)) = "" Or Trim(CStr(wsF.Cells(r, "P").Formula)) = "" Or Trim(CStr(wsF.Cells(r, "T").Formula)) = "" Then
-                    wsF.Range("O2:T2").Copy Destination:=wsF.Range("O" & r & ":T" & r)
-                End If
-            End If
-        Next r
-    End If
-    Application.CalculateFull
-
-    For r = checkStart To lastF
-        If HasFormRowData(wsF, r) Then
-            Dim chkKey As String, chkId As String
-            chkKey = SafeCellText(wsF.Cells(r, "P"))
-            chkId = SafeCellText(wsF.Cells(r, "A"))
-            If chkKey <> "" Then
-                If Not IsKeyInLabSamples(wsL, chkKey) Then
-                    If UCase(SafeCellText(wsF.Cells(r, "U"))) = "IMPORTED" Then
-                        wsF.Cells(r, "U").ClearContents
-                    End If
-                    If chkId <> "" Then UnlogFormId wsLst, chkId
-                End If
-            End If
-        End If
-    Next r
-
-    Dim importedCount As Long, skippedErr As Long, skipDetails As String
-    importedCount = 0: skippedErr = 0: skipDetails = ""
-
-    For r = 2 To lastF
-        If Not HasFormRowData(wsF, r) Then GoTo NextFormRow
-
-        If Trim(CStr(wsF.Cells(2, "O").Formula)) <> "" Then
-            If Trim(CStr(wsF.Cells(r, "O").Formula)) = "" Or Trim(CStr(wsF.Cells(r, "T").Formula)) = "" Then
-                wsF.Range("O2:T2").Copy Destination:=wsF.Range("O" & r & ":T" & r)
-                wsF.Rows(r).Calculate
-            End If
-        End If
-
-        Dim qcVal As String, impVal As String, formId As String
-        If IsError(wsF.Cells(r, "T").Value) Then
-            qcVal = "ERR"
-        Else
-            qcVal = UCase(SafeCellText(wsF.Cells(r, "T")))
-        End If
-        impVal = UCase(SafeCellText(wsF.Cells(r, "U")))
-        formId = SafeCellText(wsF.Cells(r, "A"))
-
-        If impVal = "IMPORTED" Then GoTo NextFormRow
-        If formId <> "" And IsFormIdLogged(wsLst, formId) Then
-            wsF.Cells(r, "U").Value = "Imported"
-            GoTo NextFormRow
-        End If
-
-        If qcVal <> "OK" Then
-            skippedErr = skippedErr + 1
-            skipDetails = skipDetails & vbCrLf & " - Row " & r & " (ID " & formId & "): Form_QC_Check = " & qcVal
-            GoTo NextFormRow
-        End If
-
-        Dim optID As String, tpRaw As Variant, tpNum As Long
-        optID = UCase(SafeCellText(wsF.Cells(r, "O")))
-        tpRaw = wsF.Cells(r, "H").Value
-        If optID = "" Or Not IsNumeric(tpRaw) Then
-            skippedErr = skippedErr + 1
-            skipDetails = skipDetails & vbCrLf & " - Row " & r & " (ID " & formId & "): Missing OPT_ID or Trimester"
-            GoTo NextFormRow
-        End If
-        tpNum = CLng(tpRaw)
-        If tpNum < 1 Or tpNum > 3 Then
-            skippedErr = skippedErr + 1
-            skipDetails = skipDetails & vbCrLf & " - Row " & r & " (ID " & formId & "): Trimester must be 1-3"
-            GoTo NextFormRow
-        End If
-
-        Dim lRow As Long, wasCreated As Boolean
-        lRow = FindOrCreateLabRow(wsL, optID, tpNum, wasCreated)
-
-        Dim parsedDt As Variant
-        parsedDt = ParseFormDateSafe(wsF.Cells(r, "F").Value)
-        If Not IsEmpty(parsedDt) Then
-            WriteCellSafe wsL, lRow, "E", CDate(parsedDt), True, False
-        End If
-
-        If Not IsError(wsF.Cells(r, "Q").Value) Then
-            If IsNumeric(wsF.Cells(r, "Q").Value) And SafeCellText(wsF.Cells(r, "Q")) <> "" Then
-                WriteCellSafe wsL, lRow, "F", CDbl(wsF.Cells(r, "Q").Value), False, False
-            End If
-        End If
-        If Not IsError(wsF.Cells(r, "R").Value) Then
-            If IsNumeric(wsF.Cells(r, "R").Value) And SafeCellText(wsF.Cells(r, "R")) <> "" Then
-                WriteCellSafe wsL, lRow, "G", CDbl(wsF.Cells(r, "R").Value), False, False
-            End If
-        End If
-        If Not IsError(wsF.Cells(r, "S").Value) Then
-            If IsNumeric(wsF.Cells(r, "S").Value) And SafeCellText(wsF.Cells(r, "S")) <> "" Then
-                WriteCellSafe wsL, lRow, "L", CDbl(wsF.Cells(r, "S").Value), False, False
-            End If
-        End If
-
-        If IsNumeric(wsF.Cells(r, "K").Value) And SafeCellText(wsF.Cells(r, "K")) <> "" Then
-            WriteCellSafe wsL, lRow, "H", CLng(wsF.Cells(r, "K").Value), False, False
-        End If
-        If IsNumeric(wsF.Cells(r, "M").Value) And SafeCellText(wsF.Cells(r, "M")) <> "" Then
-            WriteCellSafe wsL, lRow, "M", CLng(wsF.Cells(r, "M").Value), False, False
-        End If
-        If IsNumeric(wsF.Cells(r, "N").Value) And SafeCellText(wsF.Cells(r, "N")) <> "" Then
-            WriteCellSafe wsL, lRow, "R", CLng(wsF.Cells(r, "N").Value), False, False
-        End If
-
-        wsF.Cells(r, "U").Value = "Imported"
-        If formId <> "" Then LogFormId wsLst, formId
-        importedCount = importedCount + 1
-
-NextFormRow:
-    Next r
-
-    If importedCount > 0 Then SortLabSamplesByDateTime
-
-    Application.Calculate
-
-SyncClean:
-    If fProt Then wsF.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
-    Application.EnableEvents = True
-    Application.ScreenUpdating = True
-
-    Dim msg As String
-    If lastF < 2 Then
-        msg = "No form responses found to sync."
-    Else
-        msg = "Checked last 50 rows (rows " & checkStart & "-" & lastF & ")." & vbCrLf & _
-              importedCount & " form response(s) synced to Lab_Samples."
-        If skippedErr > 0 Then msg = msg & vbCrLf & skippedErr & " row(s) skipped:" & skipDetails
-    End If
-    MsgBox msg, vbInformation, "Sync Complete"
-    Exit Sub
-
-SyncErr:
-    MsgBox "Sync failed on Form_Responses row " & r & ": " & Err.Description, vbCritical, "Sync Error"
-    Resume SyncClean
-End Sub
-
-Private Function HasFormRowData(ByVal wsF As Worksheet, ByVal r As Long) As Boolean
-    HasFormRowData = (SafeCellText(wsF.Cells(r, "F")) <> "" Or _
-                      SafeCellText(wsF.Cells(r, "G")) <> "" Or _
-                      SafeCellText(wsF.Cells(r, "H")) <> "" Or _
-                      SafeCellText(wsF.Cells(r, "I")) <> "")
-End Function
-
-Private Function SafeCellText(ByVal c As Range) As String
-    If IsError(c.Value) Or IsEmpty(c.Value) Then
-        SafeCellText = ""
-    Else
-        SafeCellText = Trim(CStr(c.Value))
-    End If
-End Function
-
-Private Function IsKeyInLabSamples(ByVal wsL As Worksheet, ByVal visitKey As String) As Boolean
-    Dim lastL As Long, i As Long
-    lastL = wsL.Cells(wsL.Rows.Count, "A").End(xlUp).Row
-    If wsL.Cells(wsL.Rows.Count, "B").End(xlUp).Row > lastL Then lastL = wsL.Cells(wsL.Rows.Count, "B").End(xlUp).Row
-    For i = 2 To lastL
-        If Not IsError(wsL.Cells(i, "A").Value) Then
-            If UCase(Trim(CStr(wsL.Cells(i, "A").Value))) = UCase(visitKey) Then
-                IsKeyInLabSamples = True
-                Exit Function
-            End If
-        End If
-    Next i
-    IsKeyInLabSamples = False
-End Function
-
-Private Function ParseFormDateSafe(ByVal v As Variant) As Variant
-    If IsError(v) Or IsEmpty(v) Then Exit Function
-    If IsDate(v) Then
-        ParseFormDateSafe = CDate(v)
-        Exit Function
-    End If
-    If IsNumeric(v) Then
-        If val(v) > 20000 And val(v) < 80000 Then
-            ParseFormDateSafe = CDate(val(v))
-            Exit Function
-        End If
-    End If
-    Dim s As String
-    s = Trim(CStr(v))
-    If Len(s) >= 10 And Mid(s, 5, 1) = "-" And Mid(s, 8, 1) = "-" Then
-        If IsNumeric(Left(s, 4)) And IsNumeric(Mid(s, 6, 2)) And IsNumeric(Mid(s, 9, 2)) Then
-            ParseFormDateSafe = DateSerial(CLng(Left(s, 4)), CLng(Mid(s, 6, 2)), CLng(Mid(s, 9, 2)))
-            Exit Function
-        End If
-    End If
-End Function
-
-Private Function IsFormIdLogged(ByVal wsLst As Worksheet, ByVal formId As String) As Boolean
-    Dim lastW As Long, i As Long
-    lastW = wsLst.Cells(wsLst.Rows.Count, "W").End(xlUp).Row
-    For i = 2 To lastW
-        If Trim(CStr(wsLst.Cells(i, "W").Value)) = formId Then
-            IsFormIdLogged = True
-            Exit Function
-        End If
-    Next i
-    IsFormIdLogged = False
-End Function
-
-Private Sub LogFormId(ByVal wsLst As Worksheet, ByVal formId As String)
-    Dim lastW As Long
-    lastW = wsLst.Cells(wsLst.Rows.Count, "W").End(xlUp).Row
-    If lastW < 1 Then lastW = 1
-    If wsLst.Range("W1").Value = "" Then wsLst.Range("W1").Value = "Imported_Form_IDs"
-    wsLst.Cells(lastW + 1, "W").Value = formId
-End Sub
-
-Private Sub UnlogFormId(ByVal wsLst As Worksheet, ByVal formId As String)
-    If formId = "" Then Exit Sub
-    Dim lastW As Long, i As Long
-    lastW = wsLst.Cells(wsLst.Rows.Count, "W").End(xlUp).Row
-    For i = lastW To 2 Step -1
-        If Trim(CStr(wsLst.Cells(i, "W").Value)) = formId Then
-            wsLst.Cells(i, "W").ClearContents
-        End If
-    Next i
-End Sub
-
-Public Sub SortLabSamplesByDateTime()
-    Dim wsL As Worksheet
-    Set wsL = ThisWorkbook.Sheets("Lab_Samples")
-
-    Dim lastR As Long, colLet As Variant, cLast As Long
-    lastR = 1
-    For Each colLet In Array("B", "E", "F", "J", "O", "S")
-        cLast = wsL.Cells(wsL.Rows.Count, CStr(colLet)).End(xlUp).Row
-        If cLast > lastR Then lastR = cLast
-    Next colLet
-    If lastR < 2 Then Exit Sub
-
-    ' Find the last row that has any manual cryobox location override (Cols J, O, or S)
-    Dim lastManualRow As Long, r As Long
-    lastManualRow = 1
-    For r = lastR To 2 Step -1
-        If Trim(CStr(wsL.Cells(r, "J").Value)) <> "" Or _
-           Trim(CStr(wsL.Cells(r, "O").Value)) <> "" Or _
-           Trim(CStr(wsL.Cells(r, "S").Value)) <> "" Then
-            lastManualRow = r
-            Exit For
-        End If
-    Next r
-
-    Dim startSortRow As Long
-    startSortRow = lastManualRow + 1
-    If startSortRow > lastR Then Exit Sub
-
-    Dim wasProt As Boolean, prevEvents As Boolean, prevScreen As Boolean
-    wasProt = wsL.ProtectContents
-    prevEvents = Application.EnableEvents
-    prevScreen = Application.ScreenUpdating
-    Application.EnableEvents = False
-    Application.ScreenUpdating = False
-    On Error GoTo SortClean
-
-    If wasProt Then wsL.Unprotect Password:=SHEET_PWD
-    If wsL.FilterMode Then wsL.ShowAllData
-
-    If startSortRow < lastR Then
-        With wsL.Sort
-            .SortFields.Clear
-            .SortFields.Add Key:=wsL.Range("E" & startSortRow & ":E" & lastR), SortOn:=xlSortOnValues, Order:=xlAscending, DataOption:=xlSortNormal
-            .SortFields.Add Key:=wsL.Range("F" & startSortRow & ":F" & lastR), SortOn:=xlSortOnValues, Order:=xlAscending, DataOption:=xlSortNormal
-            .SortFields.Add Key:=wsL.Range("B" & startSortRow & ":B" & lastR), SortOn:=xlSortOnValues, Order:=xlAscending, DataOption:=xlSortNormal
-            .SortFields.Add Key:=wsL.Range("D" & startSortRow & ":D" & lastR), SortOn:=xlSortOnValues, Order:=xlAscending, DataOption:=xlSortNormal
-            .SetRange wsL.Range("A" & startSortRow & ":V" & lastR)
-            .Header = xlNo
-            .MatchCase = False
-            .Orientation = xlTopToBottom
-            .Apply
-        End With
-    End If
-
-    RebuildLabAutoLocFormulas wsL, startSortRow, lastR
-    Application.Calculate
-
-SortClean:
-    If wasProt Then wsL.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
-    Application.EnableEvents = prevEvents
-    Application.ScreenUpdating = prevScreen
-End Sub
-
-Private Sub RebuildLabAutoLocFormulas(ByVal wsL As Worksheet, ByVal fromRow As Long, ByVal toRow As Long)
-    Dim wasProt As Boolean
-    wasProt = wsL.ProtectContents
-    If wasProt Then wsL.Unprotect Password:=SHEET_PWD
-
-    Dim r As Long
-    Dim pPrev As String, sPrev As String, rPrev As String
-    Dim pStart As String, pEnd As String, sStart As String, sEnd As String, rStart As String, rEnd As String
-
-    For r = fromRow To toRow
-        If r <= 2 Then
-            pPrev = "0"
-            sPrev = "0"
-            rPrev = "0"
-        Else
-            pPrev = "IFERROR(LOOKUP(2,1/(Cryobox_Live_Calc!$E$2:E" & (r - 1) & ">0),Cryobox_Live_Calc!$E$2:E" & (r - 1) & "),0)"
-            sPrev = "IFERROR(LOOKUP(2,1/(Cryobox_Live_Calc!$I$2:I" & (r - 1) & ">0),Cryobox_Live_Calc!$I$2:I" & (r - 1) & "),0)"
-            rPrev = "IFERROR(LOOKUP(2,1/(Cryobox_Live_Calc!$N$2:N" & (r - 1) & ">0),Cryobox_Live_Calc!$N$2:N" & (r - 1) & "),0)"
-        End If
-
-        pStart = """P.""&TEXT(INT((" & pPrev & ")/100)+1,""000"")&"".""&CHAR(65+INT(MOD(" & pPrev & ",100)/10))&(MOD(" & pPrev & ",10)+1)"
-        pEnd = """P.""&TEXT(INT((" & pPrev & "+H" & r & "-1)/100)+1,""000"")&"".""&CHAR(65+INT(MOD(" & pPrev & "+H" & r & "-1,100)/10))&(MOD(" & pPrev & "+H" & r & "-1,10)+1)"
-        wsL.Range("K" & r).Formula = "=IF(OR(H" & r & "="""", H" & r & "<=0), """", IF(H" & r & "=1, " & pStart & ", " & pStart & "&"" - ""&" & pEnd & "))"
-
-        sStart = """S.""&TEXT(INT((" & sPrev & ")/100)+1,""000"")&"".""&CHAR(65+INT(MOD(" & sPrev & ",100)/10))&(MOD(" & sPrev & ",10)+1)"
-        sEnd = """S.""&TEXT(INT((" & sPrev & "+M" & r & "-1)/100)+1,""000"")&"".""&CHAR(65+INT(MOD(" & sPrev & "+M" & r & "-1,100)/10))&(MOD(" & sPrev & "+M" & r & "-1,10)+1)"
-        wsL.Range("P" & r).Formula = "=IF(OR(M" & r & "="""", M" & r & "<=0), """", IF(M" & r & "=1, " & sStart & ", " & sStart & "&"" - ""&" & sEnd & "))"
-
-        rStart = """R.""&TEXT(INT((" & rPrev & ")/49)+1,""000"")&"".""&CHAR(65+INT(MOD(" & rPrev & ",49)/7))&(MOD(MOD(" & rPrev & ",49),7)+1)"
-        rEnd = """R.""&TEXT(INT((" & rPrev & "+R" & r & "-1)/49)+1,""000"")&"".""&CHAR(65+INT(MOD(" & rPrev & "+R" & r & "-1,49)/7))&(MOD(MOD(" & rPrev & "+R" & r & "-1,49),7)+1)"
-        wsL.Range("T" & r).Formula = "=IF(OR(R" & r & "="""", R" & r & "<=0), """", IF(R" & r & "=1, " & rStart & ", " & rStart & "&"" - ""&" & rEnd & "))"
-    Next r
-
-    If wasProt Then wsL.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
-End Sub
-
-Private Function FindLabRowByOptTp(ByVal wsL As Worksheet, ByVal optID As String, ByVal tpNum As Long) As Long
-    Dim lastR As Long, r As Long
-    lastR = wsL.Cells(wsL.Rows.Count, "B").End(xlUp).Row
-    For r = 2 To lastR
-        If UCase(Trim(CStr(wsL.Cells(r, "B").Value))) = UCase(Trim(optID)) And CLng(val(wsL.Cells(r, "D").Value)) = tpNum Then
-            FindLabRowByOptTp = r
-            Exit Function
-        End If
-    Next r
-End Function
-```
-""")
 # ==============================================================================
 # CONFIGURATION & STYLES
 # ==============================================================================
@@ -3167,3 +1904,1267 @@ def main():
 
 if __name__ == "__main__":
     main()
+    st.write("""
+
+Option Explicit
+
+Private Const SHEET_PWD As String = "optima"
+Private Const DEFAULT_OPT_SITE As String = "10"
+
+Public Sub SaveMasterEntryUpdates()
+    Dim wsM As Worksheet, wsP As Worksheet, wsV As Worksheet, wsL As Worksheet, wsC As Worksheet, wsLst As Worksheet
+    Set wsM = ThisWorkbook.Sheets("Master_Entry")
+    Set wsP = ThisWorkbook.Sheets("Participants")
+    Set wsV = ThisWorkbook.Sheets("Clinical_Visits")
+    Set wsL = ThisWorkbook.Sheets("Lab_Samples")
+    Set wsC = ThisWorkbook.Sheets("CFT_Tracking")
+    Set wsLst = ThisWorkbook.Sheets("Validation_Lists")
+
+    Dim origC3 As Variant, origC4 As Variant, origC6 As Variant
+    origC3 = wsM.Range("C3").Value
+    origC4 = wsM.Range("C4").Value
+    origC6 = wsM.Range("C6").Value
+
+    Dim optID As String, urnVal As String, tpVal As String, lastNameSearch As String
+    optID = Trim(CStr(wsM.Range("C5").Value))
+    urnVal = Trim(CStr(wsM.Range("E5").Value))
+    tpVal = Trim(CStr(origC6))
+    If Trim(CStr(origC3)) = "" And Trim(CStr(origC4)) <> "" And Not IsNumeric(Trim(CStr(origC4))) Then
+        lastNameSearch = Trim(CStr(origC4))
+    Else
+        lastNameSearch = ""
+    End If
+
+    Dim r As Long, pendingCount As Long
+    pendingCount = 0
+    For r = 9 To 67
+        If Not IsLockedMasterRow(r) Then
+            If Trim(CStr(wsM.Range("E" & r).Value)) <> "" Then pendingCount = pendingCount + 1
+        End If
+    Next r
+
+    If pendingCount = 0 Then
+        MsgBox "No new values entered in Column E.", vbInformation, "Nothing to Save"
+        wsM.Activate
+        Exit Sub
+    End If
+
+    Application.ScreenUpdating = False
+    Application.EnableEvents = False
+    On Error GoTo ErrHandler
+
+    Dim mProt As Boolean, abortSave As Boolean
+    Dim savedCount As Long, errCount As Long
+    mProt = wsM.ProtectContents
+    abortSave = False
+    savedCount = 0: errCount = 0
+    If mProt Then wsM.Unprotect Password:=SHEET_PWD
+    wsM.Range("F9:F67").ClearContents
+
+    Dim pRow As Long, vRow As Long, lRow As Long, cRow As Long
+    Dim createdP As Long, createdV As Long, createdL As Long, createdC As Long
+    Dim wasCreated As Boolean
+    pRow = 0: vRow = 0: lRow = 0: cRow = 0
+    createdP = 0: createdV = 0: createdL = 0: createdC = 0
+
+    If optID <> "" Or urnVal <> "" Or lastNameSearch <> "" Then
+        pRow = FindParticipantRow(wsP, optID, urnVal, lastNameSearch)
+    End If
+
+    ' Do not allow an invalid/unlisted value in C3 to create a new participant
+    If Trim(CStr(origC3)) <> "" And pRow = 0 Then
+        MsgBox "OPT ID '" & Trim(CStr(origC3)) & "' was not found in Participants. Please select an existing OPT ID from the C3 dropdown, or clear C3 & C4 to add a new participant.", vbExclamation, "Invalid OPT ID"
+        abortSave = True
+        GoTo CleanExit
+    End If
+
+    Dim rawEnteredOPT As String, enteredOPT As String
+    rawEnteredOPT = Trim(CStr(wsM.Range("E9").Value))
+    If UCase(rawEnteredOPT) = "CLEAR" Or UCase(rawEnteredOPT) = "[CLEAR]" Then
+        enteredOPT = ""
+    ElseIf rawEnteredOPT <> "" Then
+        enteredOPT = NormalizeOptId(rawEnteredOPT)
+        If enteredOPT = "" Then
+            wsM.Range("F9").Value = "ERR: Invalid OPT Number (enter digits e.g. 532/1000 or OPT-XX-XXX)"
+            errCount = errCount + 1
+            abortSave = True
+            GoTo CleanExit
+        ElseIf UCase(rawEnteredOPT) <> enteredOPT Then
+            wsM.Range("E9").Value = enteredOPT
+        End If
+    End If
+
+    If pRow = 0 Then
+        Dim newURN As String, newLName As String
+        newLName = Trim(CStr(wsM.Range("E10").Value))
+        newURN = Trim(CStr(wsM.Range("E12").Value))
+        If newURN = "" And IsNumeric(urnVal) Then newURN = urnVal
+
+        If newURN <> "" Or newLName <> "" Or enteredOPT <> "" Then
+            If MsgBox("No matching participant found. Add a NEW participant to Participants?", vbYesNo + vbQuestion, "Add New Participant") = vbYes Then
+                Dim createOPT As String
+                ' Only use E9 (enteredOPT) — never create an OPT ID from C3/C5
+                createOPT = enteredOPT
+                pRow = CreateNewParticipantRow(wsP, createOPT, newURN)
+                createdP = pRow
+                If createOPT <> "" Then
+                    optID = createOPT
+                    AddOptToValidationList createOPT
+                    wsM.Range("C3").Value = createOPT
+                    wsM.Range("C4").ClearContents
+                ElseIf newURN <> "" Then
+                    wsM.Range("C3").ClearContents
+                    If IsNumeric(newURN) Then wsM.Range("C4").Value = CLng(newURN) Else wsM.Range("C4").Value = newURN
+                End If
+                urnVal = newURN
+            End If
+        End If
+    End If
+
+    ' Stage undo snapshot in memory; only commit snapshot if savedCount > 0
+    Dim undoArr(1 To 70, 1 To 6) As Variant
+
+    For r = 9 To 67
+        If IsLockedMasterRow(r) Then GoTo NextRow
+        Dim rawVal As Variant, sRaw As String
+        rawVal = wsM.Range("E" & r).Value
+        sRaw = Trim(CStr(rawVal))
+        If sRaw = "" Then GoTo NextRow
+
+        Dim isClearCmd As Boolean
+        isClearCmd = (UCase(sRaw) = "CLEAR" Or UCase(sRaw) = "[CLEAR]")
+
+        Dim targetSheet As String, targetCol As String, isDateField As Boolean, isDateTimeField As Boolean
+        GetTargetMapping r, targetSheet, targetCol, isDateField, isDateTimeField
+        If targetSheet = "" Then GoTo NextRow
+
+        Dim writeVal As Variant
+        If isClearCmd Then
+            writeVal = Empty
+        ElseIf isDateField Then
+            writeVal = ParseDateDDMMYYYY(rawVal)
+            If IsError(writeVal) Then
+                wsM.Range("F" & r).Value = "ERR: Invalid date (use DD-MM-YYYY)"
+                errCount = errCount + 1
+                GoTo NextRow
+            End If
+        ElseIf r = 51 Or r = 52 Or r = 55 Then
+            writeVal = NormalizeTimeNoColon(rawVal)
+            If IsError(writeVal) Then
+                wsM.Range("F" & r).Value = "ERR: Invalid time (use HHMM or HH:MM)"
+                errCount = errCount + 1
+                GoTo NextRow
+            End If
+        Else
+            writeVal = rawVal
+        End If
+
+        Dim prevVal As Variant
+        Select Case targetSheet
+            Case "Participants"
+                If pRow = 0 Then
+                    wsM.Range("F" & r).Value = "ERR: Select patient or enter Name/URN to add"
+                    errCount = errCount + 1
+                Else
+                    If r = 9 And Not isClearCmd Then
+                        Dim normOpt As String
+                        normOpt = NormalizeOptId(writeVal)
+                        If normOpt = "" Then
+                            wsM.Range("F" & r).Value = "ERR: Invalid OPT Number (enter digits or OPT-XX-XXX)"
+                            errCount = errCount + 1
+                            GoTo NextRow
+                        End If
+                        writeVal = normOpt
+                        rawVal = normOpt
+                        optID = normOpt
+                        AddOptToValidationList optID
+                        wsM.Range("C3").Value = optID
+                        wsM.Range("C4").ClearContents
+                    End If
+
+                    prevVal = wsP.Range(targetCol & pRow).Value
+                    If isClearCmd Then
+                        ClearCellSafe wsP, pRow, targetCol
+                        wsM.Range("F" & r).Value = "OK - Cleared"
+                    Else
+                        WriteCellSafe wsP, pRow, targetCol, writeVal, isDateField, isDateTimeField
+                        wsM.Range("F" & r).Value = "OK"
+                    End If
+                    savedCount = savedCount + 1
+                    RecordUndoItem undoArr, savedCount, r, "Participants", pRow, targetCol, prevVal, rawVal
+                    wsM.Range("E" & r).ClearContents
+                End If
+
+            Case "Clinical_Visits"
+                If optID = "" Then
+                    wsM.Range("F" & r).Value = "ERR: Clinical_Visits requires OPT_ID"
+                    errCount = errCount + 1
+                Else
+                    If vRow = 0 Then
+                        vRow = FindOrCreateVisitRow(wsV, optID, wasCreated)
+                        If wasCreated Then createdV = vRow
+                    End If
+                    prevVal = wsV.Range(targetCol & vRow).Value
+                    If isClearCmd Then
+                        ClearCellSafe wsV, vRow, targetCol
+                        wsM.Range("F" & r).Value = "OK - Cleared"
+                    Else
+                        WriteCellSafe wsV, vRow, targetCol, writeVal, isDateField, isDateTimeField
+                        wsM.Range("F" & r).Value = "OK"
+                    End If
+                    savedCount = savedCount + 1
+                    RecordUndoItem undoArr, savedCount, r, "Clinical_Visits", vRow, targetCol, prevVal, rawVal
+                    wsM.Range("E" & r).ClearContents
+                End If
+
+            Case "Lab_Samples"
+                If optID = "" Or (tpVal <> "1" And tpVal <> "2" And tpVal <> "3") Then
+                    wsM.Range("F" & r).Value = "ERR: Lab_Samples requires OPT_ID & Timepoint 1-3"
+                    errCount = errCount + 1
+                Else
+                    If lRow = 0 Then
+                        lRow = FindOrCreateLabRow(wsL, optID, CLng(tpVal), wasCreated)
+                        If wasCreated Then createdL = lRow
+                    End If
+                    prevVal = wsL.Range(targetCol & lRow).Value
+                    If isClearCmd Then
+                        ClearCellSafe wsL, lRow, targetCol
+                        wsM.Range("F" & r).Value = "OK - Cleared"
+                    Else
+                        WriteCellSafe wsL, lRow, targetCol, writeVal, isDateField, isDateTimeField, (r = 51 Or r = 52 Or r = 55)
+                        wsM.Range("F" & r).Value = "OK"
+                    End If
+                    savedCount = savedCount + 1
+                    RecordUndoItem undoArr, savedCount, r, "Lab_Samples", lRow, targetCol, prevVal, rawVal
+                    wsM.Range("E" & r).ClearContents
+                End If
+
+            Case "CFT_Tracking"
+                If optID = "" Then
+                    wsM.Range("F" & r).Value = "ERR: CFT_Tracking requires OPT_ID"
+                    errCount = errCount + 1
+                Else
+                    If cRow = 0 Then
+                        cRow = FindOrCreateCftRow(wsC, optID, wasCreated)
+                        If wasCreated Then createdC = cRow
+                    End If
+                    prevVal = wsC.Range(targetCol & cRow).Value
+                    If isClearCmd Then
+                        ClearCellSafe wsC, cRow, targetCol
+                        wsM.Range("F" & r).Value = "OK - Cleared"
+                    Else
+                        WriteCellSafe wsC, cRow, targetCol, writeVal, isDateField, isDateTimeField
+                        wsM.Range("F" & r).Value = "OK"
+                    End If
+                    savedCount = savedCount + 1
+                    RecordUndoItem undoArr, savedCount, r, "CFT_Tracking", cRow, targetCol, prevVal, rawVal
+                    wsM.Range("E" & r).ClearContents
+                End If
+        End Select
+
+NextRow:
+    Next r
+
+    ' Sort non-override Lab_Samples rows at the bottom by Date then Time and sync Undo row numbers
+    If lRow > 0 Then
+        SortLabSamplesByDateTime
+        If savedCount > 0 Then
+            Dim postSortLRow As Long, uIdx As Long
+            postSortLRow = FindLabRowByOptTp(wsL, optID, CLng(tpVal))
+            If postSortLRow > 0 Then
+                If createdL > 0 Then createdL = postSortLRow
+                For uIdx = 1 To savedCount
+                    If undoArr(uIdx, 2) = "Lab_Samples" Then undoArr(uIdx, 3) = postSortLRow
+                Next uIdx
+            End If
+        End If
+    End If
+
+    ' Persist undo snapshot into hidden Validation_Lists!L1:U70
+    If savedCount > 0 Then
+        wsLst.Range("L1:U70").ClearContents
+        wsLst.Range("L1").Value = Now
+        wsLst.Range("M1").Value = optID
+        wsLst.Range("N1").Value = urnVal
+        wsLst.Range("O1").Value = origC6
+        wsLst.Range("P1").Value = createdP
+        wsLst.Range("Q1").Value = createdV
+        wsLst.Range("R1").Value = createdL
+        wsLst.Range("S1").Value = createdC
+        wsLst.Range("T1").Value = origC3
+        wsLst.Range("U1").Value = origC4
+
+        Dim i As Long
+        For i = 1 To savedCount
+            wsLst.Cells(i + 1, "L").Value = undoArr(i, 1)
+            wsLst.Cells(i + 1, "M").Value = undoArr(i, 2)
+            wsLst.Cells(i + 1, "N").Value = undoArr(i, 3)
+            wsLst.Cells(i + 1, "O").Value = undoArr(i, 4)
+            wsLst.Cells(i + 1, "P").Value = undoArr(i, 5)
+            wsLst.Cells(i + 1, "Q").Value = undoArr(i, 6)
+        Next i
+    End If
+
+    Application.Calculate
+
+CleanExit:
+    If mProt Then wsM.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
+    wsM.Activate
+    Application.EnableEvents = True
+    Application.ScreenUpdating = True
+
+    If Not abortSave Then
+        If errCount > 0 Then
+            MsgBox savedCount & " saved, " & errCount & " error(s). See Column F on Master_Entry.", vbExclamation, "Save Complete (With Errors)"
+        Else
+            MsgBox savedCount & " field(s) saved successfully. See Column F.", vbInformation, "Save Complete"
+        End If
+    End If
+    Exit Sub
+
+ErrHandler:
+    errCount = errCount + 1
+    If r >= 9 And r <= 67 Then wsM.Range("F" & r).Value = "ERR: " & Err.Description
+    Resume CleanExit
+End Sub
+
+Private Sub AddOptToValidationList(ByVal newOpt As String)
+    If Trim(newOpt) = "" Then Exit Sub
+    Dim wsLst As Worksheet, lastR As Long, r As Long
+    Set wsLst = ThisWorkbook.Sheets("Validation_Lists")
+    lastR = wsLst.Cells(wsLst.Rows.Count, "F").End(xlUp).Row
+    For r = 2 To lastR
+        If UCase(Trim(CStr(wsLst.Cells(r, "F").Value))) = UCase(Trim(newOpt)) Then Exit Sub
+    Next r
+    lastR = lastR + 1
+    wsLst.Cells(lastR, "F").Value = Trim(newOpt)
+
+    Dim wsM As Worksheet, wasProt As Boolean
+    Set wsM = ThisWorkbook.Sheets("Master_Entry")
+    wasProt = wsM.ProtectContents
+    If wasProt Then wsM.Unprotect Password:=SHEET_PWD
+    On Error Resume Next
+    With wsM.Range("C3").Validation
+        .Delete
+        .Add Type:=xlValidateList, AlertStyle:=xlValidAlertStop, Operator:=xlBetween, Formula1:="=Validation_Lists!$F$2:$F$" & lastR
+        .IgnoreBlank = True
+        .InCellDropdown = True
+        .ErrorTitle = "Select Existing OPT ID"
+        .ErrorMessage = "Please select an existing OPT ID from the dropdown list."
+        .ShowError = True
+    End With
+    On Error GoTo 0
+    If wasProt Then wsM.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
+End Sub
+
+Public Function NormalizeOptId(ByVal rawInput As Variant) As String
+    Dim s As String
+    s = UCase(Trim(CStr(rawInput)))
+    If s = "" Then Exit Function
+
+    Dim numVal As Long, numFormatted As String
+
+    ' Already OPT-XX-XXX... (3 to 6 digits after second dash)
+    If Len(s) >= 10 And Len(s) <= 13 And Left(s, 4) = "OPT-" And Mid(s, 7, 1) = "-" Then
+        Dim fullNum As String
+        fullNum = Mid(s, 8)
+        If IsAllDigits(Mid(s, 5, 2)) And IsAllDigits(fullNum) And CLng(fullNum) >= 1 Then
+            NormalizeOptId = s
+            Exit Function
+        End If
+    End If
+
+    ' Short site-number XX-XXX... (e.g. 10-1000 -> OPT-10-1000)
+    Dim dashPos As Long
+    dashPos = InStr(s, "-")
+    If dashPos > 1 Then
+        Dim sitePart As String, numPart As String
+        sitePart = Left(s, dashPos - 1)
+        numPart = Mid(s, dashPos + 1)
+        If IsAllDigits(sitePart) And Len(sitePart) <= 2 And IsAllDigits(numPart) And Len(numPart) >= 1 And Len(numPart) <= 6 Then
+            numVal = CLng(numPart)
+            If numVal >= 1 Then
+                numFormatted = IIf(numVal < 1000, Right("000" & CStr(numVal), 3), CStr(numVal))
+                NormalizeOptId = "OPT-" & Right("00" & sitePart, 2) & "-" & numFormatted
+                Exit Function
+            End If
+        End If
+    End If
+
+    ' Digits only 1-6 chars (e.g. 532 -> OPT-10-532, 1000 -> OPT-10-1000)
+    If IsAllDigits(s) And Len(s) >= 1 And Len(s) <= 6 Then
+        numVal = CLng(s)
+        If numVal >= 1 Then
+            numFormatted = IIf(numVal < 1000, Right("000" & CStr(numVal), 3), CStr(numVal))
+            NormalizeOptId = "OPT-" & DEFAULT_OPT_SITE & "-" & numFormatted
+            Exit Function
+        End If
+    End If
+
+    NormalizeOptId = ""
+End Function
+
+Private Function IsAllDigits(ByVal s As String) As Boolean
+    Dim i As Long, ch As String
+    If s = "" Then Exit Function
+    For i = 1 To Len(s)
+        ch = Mid(s, i, 1)
+        If ch < "0" Or ch > "9" Then Exit Function
+    Next i
+    IsAllDigits = True
+End Function
+
+Public Sub UndoLastMasterEntryCommit()
+    Dim wsM As Worksheet, wsLst As Worksheet
+    Set wsM = ThisWorkbook.Sheets("Master_Entry")
+    Set wsLst = ThisWorkbook.Sheets("Validation_Lists")
+
+    Dim lastU As Long
+    lastU = wsLst.Cells(wsLst.Rows.Count, "L").End(xlUp).Row
+    If lastU < 2 Then
+        MsgBox "No previous commit found to undo.", vbInformation, "Nothing to Undo"
+        wsM.Activate
+        Exit Sub
+    End If
+
+    If MsgBox("Undo the last saved commit (" & (lastU - 1) & " field(s)) and move those entries back into Column E?", vbYesNo + vbQuestion, "Confirm Undo Commit") <> vbYes Then
+        Exit Sub
+    End If
+
+    Application.ScreenUpdating = False
+    Application.EnableEvents = False
+    On Error GoTo UndoErr
+
+    Dim mProt As Boolean
+    mProt = wsM.ProtectContents
+    If mProt Then wsM.Unprotect Password:=SHEET_PWD
+
+    ' Restore lookup context and clear current uncommitted inputs
+    wsM.Range("C3").Value = wsLst.Range("T1").Value
+    wsM.Range("C4").Value = wsLst.Range("U1").Value
+    wsM.Range("C6").Value = wsLst.Range("O1").Value
+
+    Dim r As Long
+    For r = 9 To 67
+        If Not wsM.Range("E" & r).Locked Then wsM.Range("E" & r).ClearContents
+    Next r
+    wsM.Range("F9:F67").ClearContents
+
+    Dim createdP As Long, createdV As Long, createdL As Long, createdC As Long
+    createdP = CLng(val(wsLst.Range("P1").Value))
+    createdV = CLng(val(wsLst.Range("Q1").Value))
+    createdL = CLng(val(wsLst.Range("R1").Value))
+    createdC = CLng(val(wsLst.Range("S1").Value))
+
+    Dim touchedLab As Boolean
+    touchedLab = (createdL > 0)
+
+    Dim k As Long, undoneCount As Long
+    undoneCount = 0
+
+    For k = 2 To lastU
+        Dim mRow As Long, shName As String, tRow As Long, tCol As String
+        Dim prevVal As Variant, origInput As Variant
+        mRow = CLng(wsLst.Cells(k, "L").Value)
+        shName = CStr(wsLst.Cells(k, "M").Value)
+        tRow = CLng(wsLst.Cells(k, "N").Value)
+        tCol = CStr(wsLst.Cells(k, "O").Value)
+        prevVal = wsLst.Cells(k, "P").Value
+        origInput = wsLst.Cells(k, "Q").Value
+
+        If shName = "Lab_Samples" Then touchedLab = True
+
+        Dim rowWasNew As Boolean
+        rowWasNew = ((shName = "Participants" And tRow = createdP) Or _
+                     (shName = "Clinical_Visits" And tRow = createdV) Or _
+                     (shName = "Lab_Samples" And tRow = createdL) Or _
+                     (shName = "CFT_Tracking" And tRow = createdC))
+
+        If Not rowWasNew Then
+            Dim wsT As Worksheet
+            Set wsT = ThisWorkbook.Sheets(shName)
+            If IsEmpty(prevVal) Or CStr(prevVal) = "" Then
+                ClearCellSafe wsT, tRow, tCol
+            Else
+                Dim dmy1 As String, dmy2 As String, isDt As Boolean, isDtTm As Boolean
+                GetTargetMapping mRow, dmy1, dmy2, isDt, isDtTm
+                WriteCellSafe wsT, tRow, tCol, prevVal, isDt, isDtTm, (shName = "Lab_Samples" And (mRow = 51 Or mRow = 52 Or mRow = 55))
+            End If
+        End If
+
+        wsM.Range("E" & mRow).Value = origInput
+        wsM.Range("F" & mRow).Value = "WARN: Undone - restored to Col E"
+        undoneCount = undoneCount + 1
+    Next k
+
+    If createdC > 0 Then DeleteRowSafe ThisWorkbook.Sheets("CFT_Tracking"), createdC
+    If createdL > 0 Then DeleteRowSafe ThisWorkbook.Sheets("Lab_Samples"), createdL
+    If createdV > 0 Then DeleteRowSafe ThisWorkbook.Sheets("Clinical_Visits"), createdV
+    If createdP > 0 Then DeleteRowSafe ThisWorkbook.Sheets("Participants"), createdP
+
+    If touchedLab Then SortLabSamplesByDateTime
+
+    wsLst.Range("L1:U70").ClearContents
+    Application.Calculate
+
+UndoClean:
+    If mProt Then wsM.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
+    wsM.Activate
+    Application.EnableEvents = True
+    Application.ScreenUpdating = True
+    MsgBox undoneCount & " field(s) undone and restored to Column E.", vbInformation, "Undo Complete"
+    Exit Sub
+
+UndoErr:
+    MsgBox "Undo failed: " & Err.Description, vbCritical, "Undo Error"
+    Resume UndoClean
+End Sub
+
+Private Sub RecordUndoItem(ByRef arr As Variant, ByVal idx As Long, ByVal mRow As Long, ByVal shName As String, ByVal tRow As Long, ByVal tCol As String, ByVal prevVal As Variant, ByVal rawInput As Variant)
+    arr(idx, 1) = mRow
+    arr(idx, 2) = shName
+    arr(idx, 3) = tRow
+    arr(idx, 4) = tCol
+    arr(idx, 5) = prevVal
+    arr(idx, 6) = rawInput
+End Sub
+
+Private Sub DeleteRowSafe(ByVal ws As Worksheet, ByVal rowNum As Long)
+    Dim minDataRow As Long
+    minDataRow = IIf(ws.Name = "Participants", 3, 2)
+    If rowNum < minDataRow Then Exit Sub
+    Dim wasProtected As Boolean
+    wasProtected = ws.ProtectContents
+    If wasProtected Then ws.Unprotect Password:=SHEET_PWD
+    ws.Rows(rowNum).Delete
+    If wasProtected Then ws.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
+End Sub
+
+Private Function IsLockedMasterRow(ByVal r As Long) As Boolean
+    Select Case r
+        Case 14, 20, 31, 32, 36, 40, 44, 54, 57, 59, 60
+            IsLockedMasterRow = True
+        Case Else
+            IsLockedMasterRow = False
+    End Select
+End Function
+
+Private Sub GetTargetMapping(ByVal r As Long, ByRef sheetName As String, ByRef colLet As String, ByRef isDateFld As Boolean, ByRef isDateTimeFld As Boolean)
+    sheetName = "": colLet = "": isDateFld = False: isDateTimeFld = False
+    Select Case r
+        ' Demographics & Screening (Participants)
+        Case 9:  sheetName = "Participants": colLet = "A"
+        Case 10: sheetName = "Participants": colLet = "C"
+        Case 11: sheetName = "Participants": colLet = "D"
+        Case 12: sheetName = "Participants": colLet = "E"
+        Case 13: sheetName = "Participants": colLet = "F":  isDateFld = True
+        Case 15: sheetName = "Participants": colLet = "H"
+        Case 16: sheetName = "Participants": colLet = "I"
+        Case 17: sheetName = "Participants": colLet = "J"
+        Case 18: sheetName = "Participants": colLet = "M":  isDateFld = True
+        Case 19: sheetName = "Participants": colLet = "P":  isDateFld = True
+        Case 21: sheetName = "Participants": colLet = "N"
+        Case 22: sheetName = "Participants": colLet = "R"
+        Case 23: sheetName = "Participants": colLet = "S"
+        Case 24: sheetName = "Participants": colLet = "T"
+        Case 25: sheetName = "Participants": colLet = "Z"   ' Reason for Declining / Notes
+        Case 26: sheetName = "Participants": colLet = "U"   ' Consent Options
+        Case 27: sheetName = "Participants": colLet = "AB"  ' Consents to CFTs (Y/N)
+        Case 28: sheetName = "Participants": colLet = "W"
+        Case 29: sheetName = "Participants": colLet = "X"
+        Case 30: sheetName = "Participants": colLet = "Y"
+
+        ' Clinical Visits
+        Case 33: sheetName = "Clinical_Visits": colLet = "E":  isDateFld = True
+        Case 34: sheetName = "Clinical_Visits": colLet = "K"   ' Enrolment REDCap
+        Case 35: sheetName = "Clinical_Visits": colLet = "L":  isDateFld = True: isDateTimeFld = True
+        Case 37: sheetName = "Clinical_Visits": colLet = "R"   ' Visit 1 Midwife
+        Case 38: sheetName = "Clinical_Visits": colLet = "S"   ' Visit 1 REDCap
+        Case 39: sheetName = "Clinical_Visits": colLet = "T":  isDateFld = True: isDateTimeFld = True
+        Case 41: sheetName = "Clinical_Visits": colLet = "AA"  ' Visit 2 Midwife
+        Case 42: sheetName = "Clinical_Visits": colLet = "AB"  ' Visit 2 REDCap
+        Case 43: sheetName = "Clinical_Visits": colLet = "AC": isDateFld = True: isDateTimeFld = True
+        Case 45: sheetName = "Clinical_Visits": colLet = "AI"  ' Visit 3 Midwife
+        Case 46: sheetName = "Clinical_Visits": colLet = "AJ"  ' Visit 3 REDCap
+        Case 47: sheetName = "Clinical_Visits": colLet = "AK": isDateFld = True
+        Case 48: sheetName = "Clinical_Visits": colLet = "AM"
+        Case 49: sheetName = "Clinical_Visits": colLet = "AQ"  ' Delivery REDCap
+
+        ' Lab Samples
+        Case 50: sheetName = "Lab_Samples": colLet = "E": isDateFld = True
+        Case 51: sheetName = "Lab_Samples": colLet = "F"
+        Case 52: sheetName = "Lab_Samples": colLet = "G"
+        Case 53: sheetName = "Lab_Samples": colLet = "H"
+        Case 55: sheetName = "Lab_Samples": colLet = "L"
+        Case 56: sheetName = "Lab_Samples": colLet = "M"
+        Case 58: sheetName = "Lab_Samples": colLet = "R"
+
+        ' CFT Tracking
+        Case 61: sheetName = "CFT_Tracking": colLet = "D": isDateFld = True
+        Case 62: sheetName = "CFT_Tracking": colLet = "F"
+        Case 63: sheetName = "CFT_Tracking": colLet = "G"
+
+        ' Withdrawal (Participants)
+        Case 64: sheetName = "Participants": colLet = "AC": isDateFld = True
+        Case 65: sheetName = "Participants": colLet = "AE"
+        Case 66: sheetName = "Participants": colLet = "AF"
+        Case 67: sheetName = "Participants": colLet = "AG"
+    End Select
+End Sub
+
+Private Sub WriteCellSafe(ByVal ws As Worksheet, ByVal rowNum As Long, ByVal colLet As String, ByVal val As Variant, ByVal isDateFld As Boolean, ByVal isDateTimeFld As Boolean, Optional ByVal isTimeFld As Boolean = False)
+    Dim wasProtected As Boolean
+    wasProtected = ws.ProtectContents
+    If wasProtected Then ws.Unprotect Password:=SHEET_PWD
+
+    With ws.Range(colLet & rowNum)
+        .Value = val
+        If isDateTimeFld Then
+            .NumberFormat = "dd-mm-yyyy hh:mm;;"
+        ElseIf isDateFld Then
+            .NumberFormat = "dd-mm-yyyy;;"
+        ElseIf isTimeFld Then
+            .NumberFormat = "hh:mm"
+        End If
+    End With
+
+    If wasProtected Then ws.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
+End Sub
+
+Public Function NormalizeTimeNoColon(ByVal rawVal As Variant) As Variant
+    If IsError(rawVal) Or IsEmpty(rawVal) Then
+        NormalizeTimeNoColon = CVErr(xlErrValue)
+        Exit Function
+    End If
+
+    Dim s As String
+    s = Trim(CStr(rawVal))
+    If s = "" Then
+        NormalizeTimeNoColon = CVErr(xlErrValue)
+        Exit Function
+    End If
+
+    If VarType(rawVal) = vbDate Or IsNumeric(rawVal) Then
+        Dim dVal As Double
+        dVal = CDbl(rawVal)
+        If dVal >= 0 And dVal < 1 Then
+            NormalizeTimeNoColon = dVal
+            Exit Function
+        End If
+
+        If dVal = Fix(dVal) And dVal >= 0 And dVal <= 2359 Then
+            Dim n As Long, hh As Long, mm As Long
+            n = CLng(dVal)
+            hh = n \ 100
+            mm = n Mod 100
+            If hh >= 0 And hh <= 23 And mm >= 0 And mm <= 59 Then
+                NormalizeTimeNoColon = CDbl(TimeSerial(hh, mm, 0))
+                Exit Function
+            End If
+        End If
+
+        NormalizeTimeNoColon = CVErr(xlErrValue)
+        Exit Function
+    End If
+
+    If InStr(s, ":") > 0 And InStr(s, "-") = 0 And InStr(s, "/") = 0 Then
+        If IsDate(s) Then
+            NormalizeTimeNoColon = CDbl(TimeValue(s))
+            Exit Function
+        End If
+    End If
+
+    NormalizeTimeNoColon = CVErr(xlErrValue)
+End Function
+
+Public Function ParseDateDDMMYYYY(ByVal v As Variant) As Variant
+    If IsError(v) Or IsEmpty(v) Then
+        ParseDateDDMMYYYY = CVErr(xlErrValue)
+        Exit Function
+    End If
+
+    If VarType(v) = vbDate Or IsNumeric(v) Then
+        ParseDateDDMMYYYY = CDate(v)
+        Exit Function
+    End If
+
+    Dim s As String, datePart As String, timePart As String, spPos As Long
+    s = Trim(CStr(v))
+    spPos = InStr(s, " ")
+    If spPos > 0 Then
+        datePart = Left(s, spPos - 1)
+        timePart = Trim(Mid(s, spPos + 1))
+    Else
+        datePart = s
+        timePart = ""
+    End If
+
+    datePart = Replace(Replace(datePart, ".", "/"), "-", "/")
+    Dim parts() As String
+    parts = Split(datePart, "/")
+
+    Dim d As Long, m As Long, y As Long, parsedDateOk As Boolean
+    parsedDateOk = False
+
+    If UBound(parts) = 2 Then
+        If IsNumeric(parts(0)) And IsNumeric(parts(1)) And IsNumeric(parts(2)) Then
+            d = CLng(parts(0)): m = CLng(parts(1)): y = CLng(parts(2))
+            If y < 100 Then y = 2000 + y
+            parsedDateOk = True
+        End If
+    ElseIf IsAllDigits(datePart) And Len(datePart) = 8 Then
+        d = CLng(Left(datePart, 2)): m = CLng(Mid(datePart, 3, 2)): y = CLng(Right(datePart, 4))
+        parsedDateOk = True
+    End If
+
+    If parsedDateOk Then
+        If m >= 1 And m <= 12 And d >= 1 And d <= 31 Then
+            Dim dtVal As Date
+            dtVal = DateSerial(y, m, d)
+            If Day(dtVal) = d And Month(dtVal) = m Then
+                If timePart <> "" Then
+                    Dim parsedTm As Variant
+                    parsedTm = NormalizeTimeNoColon(timePart)
+                    If IsError(parsedTm) Then
+                        ParseDateDDMMYYYY = CVErr(xlErrValue)
+                        Exit Function
+                    End If
+                    dtVal = dtVal + CDate(parsedTm)
+                End If
+                ParseDateDDMMYYYY = dtVal
+                Exit Function
+            End If
+        End If
+    End If
+
+    If IsDate(v) Then
+        ParseDateDDMMYYYY = CDate(v)
+    Else
+        ParseDateDDMMYYYY = CVErr(xlErrValue)
+    End If
+End Function
+
+Private Sub ClearCellSafe(ByVal ws As Worksheet, ByVal rowNum As Long, ByVal colLet As String)
+    Dim wasProtected As Boolean
+    wasProtected = ws.ProtectContents
+    If wasProtected Then ws.Unprotect Password:=SHEET_PWD
+    ws.Range(colLet & rowNum).ClearContents
+    If wasProtected Then ws.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
+End Sub
+
+Private Function FindParticipantRow(ByVal ws As Worksheet, ByVal optID As String, ByVal urnVal As String, Optional ByVal lastNameSearch As String = "") As Long
+    Dim lastR As Long, r As Long
+    lastR = ws.Cells(ws.Rows.Count, "E").End(xlUp).Row
+    If ws.Cells(ws.Rows.Count, "A").End(xlUp).Row > lastR Then lastR = ws.Cells(ws.Rows.Count, "A").End(xlUp).Row
+    If ws.Cells(ws.Rows.Count, "C").End(xlUp).Row > lastR Then lastR = ws.Cells(ws.Rows.Count, "C").End(xlUp).Row
+
+    If optID <> "" Then
+        For r = 3 To lastR
+            If UCase(Trim(CStr(ws.Cells(r, "A").Value))) = UCase(optID) Then
+                FindParticipantRow = r
+                Exit Function
+            End If
+        Next r
+    End If
+
+    If urnVal <> "" And UCase(urnVal) <> "MISSING_CHECK" Then
+        For r = 3 To lastR
+            If Trim(CStr(ws.Cells(r, "E").Value)) = urnVal Then
+                FindParticipantRow = r
+                Exit Function
+            End If
+        Next r
+    End If
+
+    If lastNameSearch <> "" Then
+        For r = 3 To lastR
+            If UCase(Trim(CStr(ws.Cells(r, "C").Value))) = UCase(lastNameSearch) Then
+                FindParticipantRow = r
+                Exit Function
+            End If
+        Next r
+    End If
+
+    FindParticipantRow = 0
+End Function
+
+Private Function CreateNewParticipantRow(ByVal ws As Worksheet, ByVal optID As String, ByVal newURN As String) As Long
+    Dim lastR As Long, newR As Long, nextNo As Long
+    lastR = ws.Cells(ws.Rows.Count, "E").End(xlUp).Row
+    If ws.Cells(ws.Rows.Count, "A").End(xlUp).Row > lastR Then lastR = ws.Cells(ws.Rows.Count, "A").End(xlUp).Row
+    If ws.Cells(ws.Rows.Count, "C").End(xlUp).Row > lastR Then lastR = ws.Cells(ws.Rows.Count, "C").End(xlUp).Row
+    If lastR < 2 Then lastR = 2
+    newR = lastR + 1
+    If lastR >= 3 Then CloneRowFormulas ws, lastR, newR, "A", "AL"
+
+    If lastR >= 3 Then
+        nextNo = Application.WorksheetFunction.Max(ws.Range("B3:B" & lastR)) + 1
+    Else
+        nextNo = 1
+    End If
+    WriteCellSafe ws, newR, "B", nextNo, False, False
+    If optID <> "" Then WriteCellSafe ws, newR, "A", optID, False, False
+    If newURN <> "" Then
+        If IsNumeric(newURN) Then
+            WriteCellSafe ws, newR, "E", CLng(newURN), False, False
+        Else
+            WriteCellSafe ws, newR, "E", newURN, False, False
+        End If
+    End If
+    CreateNewParticipantRow = newR
+End Function
+
+Private Function FindOrCreateVisitRow(ByVal ws As Worksheet, ByVal optID As String, ByRef wasCreated As Boolean) As Long
+    wasCreated = False
+    Dim lastR As Long, r As Long
+    lastR = ws.Cells(ws.Rows.Count, "A").End(xlUp).Row
+    For r = 2 To lastR
+        If UCase(Trim(CStr(ws.Cells(r, "A").Value))) = UCase(optID) Then
+            FindOrCreateVisitRow = r
+            Exit Function
+        End If
+    Next r
+
+    Dim newR As Long
+    newR = lastR + 1
+    If lastR >= 2 Then CloneRowFormulas ws, lastR, newR, "A", "AR"
+    WriteCellSafe ws, newR, "A", optID, False, False
+    wasCreated = True
+    FindOrCreateVisitRow = newR
+End Function
+
+Private Function FindOrCreateLabRow(ByVal ws As Worksheet, ByVal optID As String, ByVal tpNum As Long, ByRef wasCreated As Boolean) As Long
+    wasCreated = False
+    Dim lastR As Long, r As Long, keyStr As String
+    keyStr = UCase(optID & "_T" & tpNum)
+    lastR = ws.Cells(ws.Rows.Count, "B").End(xlUp).Row
+    For r = 2 To lastR
+        If UCase(Trim(CStr(ws.Cells(r, "A").Value))) = keyStr Then
+            FindOrCreateLabRow = r
+            Exit Function
+        End If
+    Next r
+
+    Dim newR As Long
+    newR = lastR + 1
+    If lastR >= 2 Then CloneRowFormulas ws, lastR, newR, "A", "V"
+    WriteCellSafe ws, newR, "B", optID, False, False
+    WriteCellSafe ws, newR, "D", tpNum, False, False
+    RebuildLabAutoLocFormulas ws, newR, newR
+    wasCreated = True
+    FindOrCreateLabRow = newR
+End Function
+
+Private Function FindOrCreateCftRow(ByVal ws As Worksheet, ByVal optID As String, ByRef wasCreated As Boolean) As Long
+    wasCreated = False
+    Dim lastR As Long, r As Long
+    lastR = ws.Cells(ws.Rows.Count, "A").End(xlUp).Row
+    For r = 2 To lastR
+        If UCase(Trim(CStr(ws.Cells(r, "A").Value))) = UCase(optID) Then
+            FindOrCreateCftRow = r
+            Exit Function
+        End If
+    Next r
+
+    Dim newR As Long
+    newR = lastR + 1
+    If lastR >= 2 Then CloneRowFormulas ws, lastR, newR, "A", "H"
+    WriteCellSafe ws, newR, "A", optID, False, False
+    wasCreated = True
+    FindOrCreateCftRow = newR
+End Function
+
+Private Sub CloneRowFormulas(ByVal ws As Worksheet, ByVal srcRow As Long, ByVal dstRow As Long, ByVal startCol As String, ByVal endCol As String)
+    Dim wasProtected As Boolean
+    wasProtected = ws.ProtectContents
+    If wasProtected Then ws.Unprotect Password:=SHEET_PWD
+
+    ws.Range(startCol & srcRow & ":" & endCol & srcRow).Copy Destination:=ws.Range(startCol & dstRow & ":" & endCol & dstRow)
+    Dim c As Range
+    For Each c In ws.Range(startCol & dstRow & ":" & endCol & dstRow)
+        If Not c.HasFormula Then c.ClearContents
+    Next c
+
+    If wasProtected Then ws.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
+End Sub
+
+Public Sub SyncFormResponsesToLabSamples()
+    Dim wsF As Worksheet, wsL As Worksheet, wsLst As Worksheet
+    On Error Resume Next
+    Set wsF = ThisWorkbook.Sheets("Form_Responses")
+    On Error GoTo 0
+    If wsF Is Nothing Then
+        MsgBox "Sheet 'Form_Responses' was not found.", vbExclamation, "Missing Sheet"
+        Exit Sub
+    End If
+
+    Set wsL = ThisWorkbook.Sheets("Lab_Samples")
+    Set wsLst = ThisWorkbook.Sheets("Validation_Lists")
+
+    Application.ScreenUpdating = False
+    Application.EnableEvents = False
+    On Error GoTo SyncErr
+
+    Dim fProt As Boolean
+    fProt = wsF.ProtectContents
+    If fProt Then wsF.Unprotect Password:=SHEET_PWD
+
+    Dim lastF As Long, chkCol As Variant, colLast As Long
+    lastF = 1
+    For Each chkCol In Array("A", "F", "G", "H", "I")
+        colLast = wsF.Cells(wsF.Rows.Count, CStr(chkCol)).End(xlUp).Row
+        If colLast > lastF Then lastF = colLast
+    Next chkCol
+    If wsF.ListObjects.Count > 0 Then
+        Dim lo As ListObject, tblLast As Long
+        Set lo = wsF.ListObjects(1)
+        If Not lo.DataBodyRange Is Nothing Then
+            tblLast = lo.DataBodyRange.Row + lo.DataBodyRange.Rows.Count - 1
+            If tblLast > lastF Then lastF = tblLast
+        End If
+    End If
+
+    Dim checkStart As Long, r As Long
+    checkStart = 2
+    If lastF < 2 Then GoTo SyncClean
+
+    checkStart = lastF - 49
+    If checkStart < 2 Then checkStart = 2
+
+    If Trim(CStr(wsF.Cells(2, "O").Formula)) <> "" Then
+        For r = checkStart To lastF
+            If HasFormRowData(wsF, r) Then
+                If Trim(CStr(wsF.Cells(r, "O").Formula)) = "" Or Trim(CStr(wsF.Cells(r, "P").Formula)) = "" Or Trim(CStr(wsF.Cells(r, "T").Formula)) = "" Then
+                    wsF.Range("O2:T2").Copy Destination:=wsF.Range("O" & r & ":T" & r)
+                End If
+            End If
+        Next r
+    End If
+    Application.CalculateFull
+
+    For r = checkStart To lastF
+        If HasFormRowData(wsF, r) Then
+            Dim chkKey As String, chkId As String
+            chkKey = SafeCellText(wsF.Cells(r, "P"))
+            chkId = SafeCellText(wsF.Cells(r, "A"))
+            If chkKey <> "" Then
+                If Not IsKeyInLabSamples(wsL, chkKey) Then
+                    If UCase(SafeCellText(wsF.Cells(r, "U"))) = "IMPORTED" Then
+                        wsF.Cells(r, "U").ClearContents
+                    End If
+                    If chkId <> "" Then UnlogFormId wsLst, chkId
+                End If
+            End If
+        End If
+    Next r
+
+    Dim importedCount As Long, skippedErr As Long, skipDetails As String
+    importedCount = 0: skippedErr = 0: skipDetails = ""
+
+    For r = 2 To lastF
+        If Not HasFormRowData(wsF, r) Then GoTo NextFormRow
+
+        If Trim(CStr(wsF.Cells(2, "O").Formula)) <> "" Then
+            If Trim(CStr(wsF.Cells(r, "O").Formula)) = "" Or Trim(CStr(wsF.Cells(r, "T").Formula)) = "" Then
+                wsF.Range("O2:T2").Copy Destination:=wsF.Range("O" & r & ":T" & r)
+                wsF.Rows(r).Calculate
+            End If
+        End If
+
+        Dim qcVal As String, impVal As String, formId As String
+        If IsError(wsF.Cells(r, "T").Value) Then
+            qcVal = "ERR"
+        Else
+            qcVal = UCase(SafeCellText(wsF.Cells(r, "T")))
+        End If
+        impVal = UCase(SafeCellText(wsF.Cells(r, "U")))
+        formId = SafeCellText(wsF.Cells(r, "A"))
+
+        If impVal = "IMPORTED" Then GoTo NextFormRow
+        If formId <> "" And IsFormIdLogged(wsLst, formId) Then
+            wsF.Cells(r, "U").Value = "Imported"
+            GoTo NextFormRow
+        End If
+
+        If qcVal <> "OK" Then
+            skippedErr = skippedErr + 1
+            skipDetails = skipDetails & vbCrLf & " - Row " & r & " (ID " & formId & "): Form_QC_Check = " & qcVal
+            GoTo NextFormRow
+        End If
+
+        Dim optID As String, tpRaw As Variant, tpNum As Long
+        optID = UCase(SafeCellText(wsF.Cells(r, "O")))
+        tpRaw = wsF.Cells(r, "H").Value
+        If optID = "" Or Not IsNumeric(tpRaw) Then
+            skippedErr = skippedErr + 1
+            skipDetails = skipDetails & vbCrLf & " - Row " & r & " (ID " & formId & "): Missing OPT_ID or Trimester"
+            GoTo NextFormRow
+        End If
+        tpNum = CLng(tpRaw)
+        If tpNum < 1 Or tpNum > 3 Then
+            skippedErr = skippedErr + 1
+            skipDetails = skipDetails & vbCrLf & " - Row " & r & " (ID " & formId & "): Trimester must be 1-3"
+            GoTo NextFormRow
+        End If
+
+        Dim lRow As Long, wasCreated As Boolean
+        lRow = FindOrCreateLabRow(wsL, optID, tpNum, wasCreated)
+
+        Dim parsedDt As Variant
+        parsedDt = ParseFormDateSafe(wsF.Cells(r, "F").Value)
+        If Not IsEmpty(parsedDt) Then
+            WriteCellSafe wsL, lRow, "E", CDate(parsedDt), True, False
+        End If
+
+        If Not IsError(wsF.Cells(r, "Q").Value) Then
+            If IsNumeric(wsF.Cells(r, "Q").Value) And SafeCellText(wsF.Cells(r, "Q")) <> "" Then
+                WriteCellSafe wsL, lRow, "F", CDbl(wsF.Cells(r, "Q").Value), False, False
+            End If
+        End If
+        If Not IsError(wsF.Cells(r, "R").Value) Then
+            If IsNumeric(wsF.Cells(r, "R").Value) And SafeCellText(wsF.Cells(r, "R")) <> "" Then
+                WriteCellSafe wsL, lRow, "G", CDbl(wsF.Cells(r, "R").Value), False, False
+            End If
+        End If
+        If Not IsError(wsF.Cells(r, "S").Value) Then
+            If IsNumeric(wsF.Cells(r, "S").Value) And SafeCellText(wsF.Cells(r, "S")) <> "" Then
+                WriteCellSafe wsL, lRow, "L", CDbl(wsF.Cells(r, "S").Value), False, False
+            End If
+        End If
+
+        If IsNumeric(wsF.Cells(r, "K").Value) And SafeCellText(wsF.Cells(r, "K")) <> "" Then
+            WriteCellSafe wsL, lRow, "H", CLng(wsF.Cells(r, "K").Value), False, False
+        End If
+        If IsNumeric(wsF.Cells(r, "M").Value) And SafeCellText(wsF.Cells(r, "M")) <> "" Then
+            WriteCellSafe wsL, lRow, "M", CLng(wsF.Cells(r, "M").Value), False, False
+        End If
+        If IsNumeric(wsF.Cells(r, "N").Value) And SafeCellText(wsF.Cells(r, "N")) <> "" Then
+            WriteCellSafe wsL, lRow, "R", CLng(wsF.Cells(r, "N").Value), False, False
+        End If
+
+        wsF.Cells(r, "U").Value = "Imported"
+        If formId <> "" Then LogFormId wsLst, formId
+        importedCount = importedCount + 1
+
+NextFormRow:
+    Next r
+
+    If importedCount > 0 Then SortLabSamplesByDateTime
+
+    Application.Calculate
+
+SyncClean:
+    If fProt Then wsF.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
+    Application.EnableEvents = True
+    Application.ScreenUpdating = True
+
+    Dim msg As String
+    If lastF < 2 Then
+        msg = "No form responses found to sync."
+    Else
+        msg = "Checked last 50 rows (rows " & checkStart & "-" & lastF & ")." & vbCrLf & _
+              importedCount & " form response(s) synced to Lab_Samples."
+        If skippedErr > 0 Then msg = msg & vbCrLf & skippedErr & " row(s) skipped:" & skipDetails
+    End If
+    MsgBox msg, vbInformation, "Sync Complete"
+    Exit Sub
+
+SyncErr:
+    MsgBox "Sync failed on Form_Responses row " & r & ": " & Err.Description, vbCritical, "Sync Error"
+    Resume SyncClean
+End Sub
+
+Private Function HasFormRowData(ByVal wsF As Worksheet, ByVal r As Long) As Boolean
+    HasFormRowData = (SafeCellText(wsF.Cells(r, "F")) <> "" Or _
+                      SafeCellText(wsF.Cells(r, "G")) <> "" Or _
+                      SafeCellText(wsF.Cells(r, "H")) <> "" Or _
+                      SafeCellText(wsF.Cells(r, "I")) <> "")
+End Function
+
+Private Function SafeCellText(ByVal c As Range) As String
+    If IsError(c.Value) Or IsEmpty(c.Value) Then
+        SafeCellText = ""
+    Else
+        SafeCellText = Trim(CStr(c.Value))
+    End If
+End Function
+
+Private Function IsKeyInLabSamples(ByVal wsL As Worksheet, ByVal visitKey As String) As Boolean
+    Dim lastL As Long, i As Long
+    lastL = wsL.Cells(wsL.Rows.Count, "A").End(xlUp).Row
+    If wsL.Cells(wsL.Rows.Count, "B").End(xlUp).Row > lastL Then lastL = wsL.Cells(wsL.Rows.Count, "B").End(xlUp).Row
+    For i = 2 To lastL
+        If Not IsError(wsL.Cells(i, "A").Value) Then
+            If UCase(Trim(CStr(wsL.Cells(i, "A").Value))) = UCase(visitKey) Then
+                IsKeyInLabSamples = True
+                Exit Function
+            End If
+        End If
+    Next i
+    IsKeyInLabSamples = False
+End Function
+
+Private Function ParseFormDateSafe(ByVal v As Variant) As Variant
+    If IsError(v) Or IsEmpty(v) Then Exit Function
+    If IsDate(v) Then
+        ParseFormDateSafe = CDate(v)
+        Exit Function
+    End If
+    If IsNumeric(v) Then
+        If val(v) > 20000 And val(v) < 80000 Then
+            ParseFormDateSafe = CDate(val(v))
+            Exit Function
+        End If
+    End If
+    Dim s As String
+    s = Trim(CStr(v))
+    If Len(s) >= 10 And Mid(s, 5, 1) = "-" And Mid(s, 8, 1) = "-" Then
+        If IsNumeric(Left(s, 4)) And IsNumeric(Mid(s, 6, 2)) And IsNumeric(Mid(s, 9, 2)) Then
+            ParseFormDateSafe = DateSerial(CLng(Left(s, 4)), CLng(Mid(s, 6, 2)), CLng(Mid(s, 9, 2)))
+            Exit Function
+        End If
+    End If
+End Function
+
+Private Function IsFormIdLogged(ByVal wsLst As Worksheet, ByVal formId As String) As Boolean
+    Dim lastW As Long, i As Long
+    lastW = wsLst.Cells(wsLst.Rows.Count, "W").End(xlUp).Row
+    For i = 2 To lastW
+        If Trim(CStr(wsLst.Cells(i, "W").Value)) = formId Then
+            IsFormIdLogged = True
+            Exit Function
+        End If
+    Next i
+    IsFormIdLogged = False
+End Function
+
+Private Sub LogFormId(ByVal wsLst As Worksheet, ByVal formId As String)
+    Dim lastW As Long
+    lastW = wsLst.Cells(wsLst.Rows.Count, "W").End(xlUp).Row
+    If lastW < 1 Then lastW = 1
+    If wsLst.Range("W1").Value = "" Then wsLst.Range("W1").Value = "Imported_Form_IDs"
+    wsLst.Cells(lastW + 1, "W").Value = formId
+End Sub
+
+Private Sub UnlogFormId(ByVal wsLst As Worksheet, ByVal formId As String)
+    If formId = "" Then Exit Sub
+    Dim lastW As Long, i As Long
+    lastW = wsLst.Cells(wsLst.Rows.Count, "W").End(xlUp).Row
+    For i = lastW To 2 Step -1
+        If Trim(CStr(wsLst.Cells(i, "W").Value)) = formId Then
+            wsLst.Cells(i, "W").ClearContents
+        End If
+    Next i
+End Sub
+
+Public Sub SortLabSamplesByDateTime()
+    Dim wsL As Worksheet
+    Set wsL = ThisWorkbook.Sheets("Lab_Samples")
+
+    Dim lastR As Long, colLet As Variant, cLast As Long
+    lastR = 1
+    For Each colLet In Array("B", "E", "F", "J", "O", "S")
+        cLast = wsL.Cells(wsL.Rows.Count, CStr(colLet)).End(xlUp).Row
+        If cLast > lastR Then lastR = cLast
+    Next colLet
+    If lastR < 2 Then Exit Sub
+
+    ' Find the last row that has any manual cryobox location override (Cols J, O, or S)
+    Dim lastManualRow As Long, r As Long
+    lastManualRow = 1
+    For r = lastR To 2 Step -1
+        If Trim(CStr(wsL.Cells(r, "J").Value)) <> "" Or _
+           Trim(CStr(wsL.Cells(r, "O").Value)) <> "" Or _
+           Trim(CStr(wsL.Cells(r, "S").Value)) <> "" Then
+            lastManualRow = r
+            Exit For
+        End If
+    Next r
+
+    Dim startSortRow As Long
+    startSortRow = lastManualRow + 1
+    If startSortRow > lastR Then Exit Sub
+
+    Dim wasProt As Boolean, prevEvents As Boolean, prevScreen As Boolean
+    wasProt = wsL.ProtectContents
+    prevEvents = Application.EnableEvents
+    prevScreen = Application.ScreenUpdating
+    Application.EnableEvents = False
+    Application.ScreenUpdating = False
+    On Error GoTo SortClean
+
+    If wasProt Then wsL.Unprotect Password:=SHEET_PWD
+    If wsL.FilterMode Then wsL.ShowAllData
+
+    If startSortRow < lastR Then
+        With wsL.Sort
+            .SortFields.Clear
+            .SortFields.Add Key:=wsL.Range("E" & startSortRow & ":E" & lastR), SortOn:=xlSortOnValues, Order:=xlAscending, DataOption:=xlSortNormal
+            .SortFields.Add Key:=wsL.Range("F" & startSortRow & ":F" & lastR), SortOn:=xlSortOnValues, Order:=xlAscending, DataOption:=xlSortNormal
+            .SortFields.Add Key:=wsL.Range("B" & startSortRow & ":B" & lastR), SortOn:=xlSortOnValues, Order:=xlAscending, DataOption:=xlSortNormal
+            .SortFields.Add Key:=wsL.Range("D" & startSortRow & ":D" & lastR), SortOn:=xlSortOnValues, Order:=xlAscending, DataOption:=xlSortNormal
+            .SetRange wsL.Range("A" & startSortRow & ":V" & lastR)
+            .Header = xlNo
+            .MatchCase = False
+            .Orientation = xlTopToBottom
+            .Apply
+        End With
+    End If
+
+    RebuildLabAutoLocFormulas wsL, startSortRow, lastR
+    Application.Calculate
+
+SortClean:
+    If wasProt Then wsL.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
+    Application.EnableEvents = prevEvents
+    Application.ScreenUpdating = prevScreen
+End Sub
+
+Private Sub RebuildLabAutoLocFormulas(ByVal wsL As Worksheet, ByVal fromRow As Long, ByVal toRow As Long)
+    Dim wasProt As Boolean
+    wasProt = wsL.ProtectContents
+    If wasProt Then wsL.Unprotect Password:=SHEET_PWD
+
+    Dim r As Long
+    Dim pPrev As String, sPrev As String, rPrev As String
+    Dim pStart As String, pEnd As String, sStart As String, sEnd As String, rStart As String, rEnd As String
+
+    For r = fromRow To toRow
+        If r <= 2 Then
+            pPrev = "0"
+            sPrev = "0"
+            rPrev = "0"
+        Else
+            pPrev = "IFERROR(LOOKUP(2,1/(Cryobox_Live_Calc!$E$2:E" & (r - 1) & ">0),Cryobox_Live_Calc!$E$2:E" & (r - 1) & "),0)"
+            sPrev = "IFERROR(LOOKUP(2,1/(Cryobox_Live_Calc!$I$2:I" & (r - 1) & ">0),Cryobox_Live_Calc!$I$2:I" & (r - 1) & "),0)"
+            rPrev = "IFERROR(LOOKUP(2,1/(Cryobox_Live_Calc!$N$2:N" & (r - 1) & ">0),Cryobox_Live_Calc!$N$2:N" & (r - 1) & "),0)"
+        End If
+
+        pStart = """P.""&TEXT(INT((" & pPrev & ")/100)+1,""000"")&"".""&CHAR(65+INT(MOD(" & pPrev & ",100)/10))&(MOD(" & pPrev & ",10)+1)"
+        pEnd = """P.""&TEXT(INT((" & pPrev & "+H" & r & "-1)/100)+1,""000"")&"".""&CHAR(65+INT(MOD(" & pPrev & "+H" & r & "-1,100)/10))&(MOD(" & pPrev & "+H" & r & "-1,10)+1)"
+        wsL.Range("K" & r).Formula = "=IF(OR(H" & r & "="""", H" & r & "<=0), """", IF(H" & r & "=1, " & pStart & ", " & pStart & "&"" - ""&" & pEnd & "))"
+
+        sStart = """S.""&TEXT(INT((" & sPrev & ")/100)+1,""000"")&"".""&CHAR(65+INT(MOD(" & sPrev & ",100)/10))&(MOD(" & sPrev & ",10)+1)"
+        sEnd = """S.""&TEXT(INT((" & sPrev & "+M" & r & "-1)/100)+1,""000"")&"".""&CHAR(65+INT(MOD(" & sPrev & "+M" & r & "-1,100)/10))&(MOD(" & sPrev & "+M" & r & "-1,10)+1)"
+        wsL.Range("P" & r).Formula = "=IF(OR(M" & r & "="""", M" & r & "<=0), """", IF(M" & r & "=1, " & sStart & ", " & sStart & "&"" - ""&" & sEnd & "))"
+
+        rStart = """R.""&TEXT(INT((" & rPrev & ")/49)+1,""000"")&"".""&CHAR(65+INT(MOD(" & rPrev & ",49)/7))&(MOD(MOD(" & rPrev & ",49),7)+1)"
+        rEnd = """R.""&TEXT(INT((" & rPrev & "+R" & r & "-1)/49)+1,""000"")&"".""&CHAR(65+INT(MOD(" & rPrev & "+R" & r & "-1,49)/7))&(MOD(MOD(" & rPrev & "+R" & r & "-1,49),7)+1)"
+        wsL.Range("T" & r).Formula = "=IF(OR(R" & r & "="""", R" & r & "<=0), """", IF(R" & r & "=1, " & rStart & ", " & rStart & "&"" - ""&" & rEnd & "))"
+    Next r
+
+    If wasProt Then wsL.Protect Password:=SHEET_PWD, DrawingObjects:=True, Contents:=True, Scenarios:=True, AllowFiltering:=True
+End Sub
+
+Private Function FindLabRowByOptTp(ByVal wsL As Worksheet, ByVal optID As String, ByVal tpNum As Long) As Long
+    Dim lastR As Long, r As Long
+    lastR = wsL.Cells(wsL.Rows.Count, "B").End(xlUp).Row
+    For r = 2 To lastR
+        If UCase(Trim(CStr(wsL.Cells(r, "B").Value))) = UCase(Trim(optID)) And CLng(val(wsL.Cells(r, "D").Value)) = tpNum Then
+            FindLabRowByOptTp = r
+            Exit Function
+        End If
+    Next r
+End Function
+
+""")
