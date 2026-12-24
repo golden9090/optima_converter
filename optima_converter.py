@@ -1869,7 +1869,7 @@ def build_new_workbook(file_bytes: bytes):
 def main():
     st.title("📊 OPTIMA Master Database Builder")
     st.write("Drag and drop your raw OPTIMA Excel workbook below to generate the cleaned, validated, and protected **OPTIMA_Master_Database.xlsx**.")
-
+    
     uploaded_file = st.file_uploader(
         "Drop Excel file here (.xlsx or .xlsm)",
         type=["xlsx", "xlsm"],
